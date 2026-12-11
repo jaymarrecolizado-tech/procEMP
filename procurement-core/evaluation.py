@@ -217,7 +217,7 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     if args.cmd == "stub":
-        backend = StubBackend(valid_stub_response("qwen2.5-3b-ft-procurement-stub"))
+        backend = StubBackend(valid_stub_response())
         summary = run_backend_eval(backend, build_benchmark_cases(frozen_by="dry-run"))
         out = {k: v for k, v in summary.items() if k != "results"}
         print(json.dumps(summary if args.json else out, indent=2, ensure_ascii=False))

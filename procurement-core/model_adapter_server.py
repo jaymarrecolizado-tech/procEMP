@@ -24,6 +24,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -31,6 +32,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from core import (
     CoreError, upstream_auth_headers, canonical, read_limited,
     MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, ADAPTER_TOKEN_ENV,
+    require_adapter_token, validate_secret_token,
 )
 from extraction import load_schema, validate_output
 from training_adapter import _pages_text, build_instruction
@@ -175,9 +177,14 @@ class UpstreamClient:
         raise CoreError(f"unsupported upstream kind: {self.kind}")
 
     def _post(self, url, payload):
+        raw = canonical(payload).encode("utf-8")
+        if len(raw) > MAX_REQUEST_BYTES:
+            raise CoreError(
+                f"upstream request exceeds {MAX_REQUEST_BYTES} bytes"
+            )
         req = urllib.request.Request(
             url,
-            data=canonical(payload).encode("utf-8"),
+            data=raw,
             headers=upstream_auth_headers({"Content-Type": "application/json"}),
             method="POST",
         )
@@ -234,14 +241,34 @@ def _adapter_token():
     return os.environ.get(ADAPTER_TOKEN_ENV) or None
 
 
-def _bearer_ok(headers, token):
-    """True when auth is disabled or the Bearer token matches.
+def _handler_timeout():
+    raw = os.environ.get("PROCEMP_ADAPTER_REQUEST_TIMEOUT", "30")
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise CoreError("PROCEMP_ADAPTER_REQUEST_TIMEOUT must be an integer 1-300")
+    if value < 1 or value > 300:
+        raise CoreError("PROCEMP_ADAPTER_REQUEST_TIMEOUT must be 1-300")
+    return value
 
-    Non-ASCII Authorization values are unauthorized (401), never a 500:
-    hmac.compare_digest refuses non-ASCII strings.
+
+def _redact(text, token=None):
+    text = str(text)
+    if token:
+        text = text.replace(token, "[redacted]")
+    text = re.sub(r"(?i)Authorization:\s*Bearer\s+\S+", "Authorization: Bearer [redacted]", text)
+    text = re.sub(r"(?i)Bearer\s+\S+", "Bearer [redacted]", text)
+    return text
+
+
+def _bearer_ok(headers, token):
+    """Constant-time Bearer compare on ASCII bytes. Empty expected token is never OK.
+
+    The construction-time token is used even if PROCEMP_ADAPTER_TOKEN is later
+    unset in the environment. Non-ASCII Authorization values are 401, never 500.
     """
     if not token:
-        return True
+        return False
     auth = (headers.get("Authorization") or "").strip()
     if not auth:
         return False
@@ -253,58 +280,128 @@ def _bearer_ok(headers, token):
     return hmac.compare_digest(auth_b, expected_b)
 
 
-def make_handler(adapter):
+def make_handler(adapter, token=None):
+    """Build a POST handler. Token is resolved here and kept in the closure.
+
+    Later changes to PROCEMP_ADAPTER_TOKEN do not affect a running server.
+    There is no unauthenticated POST path.
+    """
+    if token is not None:
+        expected = validate_secret_token(token, ADAPTER_TOKEN_ENV)
+    else:
+        expected = require_adapter_token()
+    timeout_s = _handler_timeout()
+
     class Handler(BaseHTTPRequestHandler):
+        timeout = timeout_s
+
+        def setup(self):
+            BaseHTTPRequestHandler.setup(self)
+            self._deadline = time.monotonic() + timeout_s
+            self._apply_deadline()
+
+        def _apply_deadline(self):
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("request deadline exceeded")
+            self.connection.settimeout(remaining)
+
         def log_message(self, fmt, *args):
-            sys.stderr.write("[adapter] " + (fmt % args) + "\n")
+            sys.stderr.write("[adapter] " + _redact(fmt % args, expected) + "\n")
 
         def _send_json(self, status, payload):
             body = canonical(payload).encode("utf-8")
+            if len(body) > MAX_RESPONSE_BYTES:
+                if payload != {"error": "response too large"}:
+                    self._send_json(502, {"error": "response too large"})
+                    return
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
+        def _read_body(self, length):
+            remaining = min(length, MAX_REQUEST_BYTES)
+            chunks = []
+            while remaining > 0:
+                self._apply_deadline()
+                piece = self.rfile.read(min(remaining, 4096))
+                if not piece:
+                    break
+                chunks.append(piece)
+                remaining -= len(piece)
+            return b"".join(chunks)
+
         def do_POST(self):  # noqa: N802
-            raw_len = self.headers.get("Content-Length", "0") or "0"
             try:
-                length = int(raw_len)
-            except (TypeError, ValueError):
-                self._send_json(400, {"error": "invalid Content-Length"})
-                return
-            if length < 0:
-                self._send_json(400, {"error": "invalid Content-Length"})
-                return
-            try:
+                if self.headers.get("Transfer-Encoding"):
+                    self._send_json(400, {"error": "Transfer-Encoding is not supported"})
+                    return
+                if "Content-Length" not in self.headers:
+                    self._send_json(411, {"error": "Content-Length required"})
+                    return
+                raw_len = self.headers.get("Content-Length")
+                try:
+                    length = int(raw_len)
+                except (TypeError, ValueError):
+                    self._send_json(400, {"error": "invalid Content-Length"})
+                    return
+                if length < 0:
+                    self._send_json(400, {"error": "invalid Content-Length"})
+                    return
+                if length == 0:
+                    self._send_json(400, {"error": "empty body"})
+                    return
                 if length > MAX_REQUEST_BYTES:
                     self._send_json(413, {
                         "error": "request body too large",
                         "max_bytes": MAX_REQUEST_BYTES,
                     })
                     return
-                token = _adapter_token()
-                if not _bearer_ok(self.headers, token):
+                if not _bearer_ok(self.headers, expected):
                     self._send_json(401, {"error": "unauthorized"})
                     return
-                raw = self.rfile.read(length) if length else b"{}"
+                raw = self._read_body(length)
                 if len(raw) > MAX_REQUEST_BYTES:
                     self._send_json(413, {
                         "error": "request body too large",
                         "max_bytes": MAX_REQUEST_BYTES,
                     })
                     return
-                req = json.loads(raw.decode("utf-8"))
+                try:
+                    text = raw.decode("utf-8")
+                    req = json.loads(text)
+                except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError):
+                    self._send_json(400, {"error": "invalid JSON"})
+                    return
+                if not isinstance(req, dict):
+                    self._send_json(400, {"error": "invalid JSON"})
+                    return
+                self._apply_deadline()
                 resp = adapter.handle(req)
                 self._send_json(200, resp)
+            except TimeoutError:
+                self._send_json(408, {"error": "request timeout"})
+            except OSError as exc:
+                if "timed out" in str(exc).lower():
+                    self._send_json(408, {"error": "request timeout"})
+                else:
+                    sys.stderr.write("[adapter] " + _redact(exc, expected) + "\n")
+                    self._send_json(500, {"error": "internal error"})
+            except CoreError as exc:
+                sys.stderr.write("[adapter] " + _redact(exc, expected) + "\n")
+                self._send_json(502, {"error": "upstream model server error"})
             except Exception as exc:
-                self._send_json(500, {"error": str(exc)})
+                sys.stderr.write("[adapter] " + _redact(exc, expected) + "\n")
+                self._send_json(500, {"error": "internal error"})
 
         def do_GET(self):  # noqa: N802
             self._send_json(200, {
                 "status": "ok",
                 "service": "procemp-extraction-adapter",
                 "advisory_only": True,
+                "auth_required": True,
                 "contract": "POST JSON {model_version,schema,pages,options}",
             })
 
@@ -312,13 +409,16 @@ def make_handler(adapter):
 
 
 def serve(host="127.0.0.1", port=8092, *, upstream_kind, upstream_url, model, timeout=120):
+    # Token is required before any socket bind or upstream client is built.
+    token = require_adapter_token()
     _assert_loopback(f"http://{host}", "bind host")
     upstream = UpstreamClient(upstream_kind, upstream_url, model, timeout=timeout)
     adapter = Adapter(upstream)
-    server = ThreadingHTTPServer((host, port), make_handler(adapter))
+    server = ThreadingHTTPServer((host, port), make_handler(adapter, token=token))
     print(f"ProcEMP extraction adapter on http://{host}:{port}/ (loopback)")
     print(f"Upstream: {upstream_kind} {upstream_url} model={model}")
     print("Advisory integration only; ProcEMP validates/fail-closes downstream.")
+    print(f"{ADAPTER_TOKEN_ENV} is required; the construction-time token is kept if the env is later unset.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -337,8 +437,12 @@ def main(argv=None):
     p.add_argument("--model", required=True, help="Upstream model name/id")
     p.add_argument("--timeout", type=int, default=120)
     args = p.parse_args(argv)
-    serve(args.host, args.port, upstream_kind=args.upstream_kind,
-          upstream_url=args.upstream_url, model=args.model, timeout=args.timeout)
+    try:
+        serve(args.host, args.port, upstream_kind=args.upstream_kind,
+              upstream_url=args.upstream_url, model=args.model, timeout=args.timeout)
+    except CoreError as exc:
+        sys.stderr.write(f"{ADAPTER_TOKEN_ENV} is required: {exc}\n")
+        return 2
     return 0
 
 

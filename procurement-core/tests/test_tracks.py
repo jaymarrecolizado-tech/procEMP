@@ -227,7 +227,8 @@ class TrainingJobTests(unittest.TestCase):
             conn.close()
 
     def test_qlora_defaults_carry_replay(self):
-        self.assertEqual(QLORA_DEFAULTS["base_model"], "Qwen2.5-3B")
+        from model_config import get_extraction_model
+        self.assertEqual(QLORA_DEFAULTS["base_model"], get_extraction_model())
         self.assertIn("rules", QLORA_DEFAULTS["notes"].lower())
 
 

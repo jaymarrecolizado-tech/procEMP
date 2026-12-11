@@ -1,8 +1,25 @@
 {
   "_comment": "Seed configuration. Values marked verified=false are placeholders and MUST be confirmed by DICT legal / BAC Secretariat before use. Application fails closed when reading them.",
   "transition_policy": {
-    "status": "UNCONFIRMED",
-    "note": "GPPB Res. 03-2025 (14 May 2025) states a subsequent issuance will clarify whether RA 9184 or RA 12009 applies during the 3-year transitory period (IRR RA 12009 Sec. 113). Until obtained, the legal officer must choose the regime explicitly per transaction."
+    "status": "PROPOSED_PENDING_LEGAL_OFFICER",
+    "note": {
+      "rule_id": "CIRC-01-2025-S5.1-PUBLICATION-DATE",
+      "cutoff_date": "2025-02-25",
+      "before_cutoff_regime": "RA9184_2016IRR",
+      "on_or_after_cutoff_regime": "RA12009_IRR",
+      "decisive_event": "first publication of the Invitation to Bid / Request for Quotation / Request for Expression of Interest",
+      "transitory_period_end": "2028-05-15",
+      "compliance_runway_not_regime_switch": true,
+      "citations": [
+        "GPPB Circular 01-2025 Sec. 5.1",
+        "GPPB Circular 01-2025 Sec. 2.3",
+        "GPPB Circular 01-2025 Sec. 5.4",
+        "IRR of RA 12009 Sec. 113.1"
+      ],
+      "approved_by": "LEGAL_OFFICER_REQUIRED",
+      "sec_5_1": "RA No. 9184 and its IRR shall be applicable in all procurement projects published prior to the effectivity of the IRR of RA No. 12009 (i.e., 25 February 2025).",
+      "pointer": "GPPB Circular 01-2025 is the subsequent issuance that GPPB Res. 03-2025 said would clarify RA 9184 vs RA 12009 during the transitory period. This rule is a proposal only until a named legal officer confirms it."
+    }
   },
   "corpus_snapshots": [
     {

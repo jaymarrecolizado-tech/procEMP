@@ -52,6 +52,10 @@ def audit_corpus(path=SEED_CORPUS_PATH):
     data = _load(path)
     chunks = data.get("chunks", [])
     unverified = [c for c in chunks if not c.get("verified")]
+    missing_source = [
+        c for c in chunks
+        if str(c.get("text") or "").startswith("SOURCE_TEXT_MISSING")
+    ]
     return {
         "source": os.path.basename(path),
         "corpus_snapshot_id": data.get("corpus_snapshot_id"),
@@ -61,6 +65,9 @@ def audit_corpus(path=SEED_CORPUS_PATH):
             "chunk_id": c.get("chunk_id"), "section": c.get("section"),
             "regime": c.get("regime"), "reason": "verified=false; cannot be cited",
         } for c in unverified],
+        "source_text_missing": [{
+            "chunk_id": c.get("chunk_id"), "section": c.get("section"),
+        } for c in missing_source],
         "fail_closed_impact": "verified=false chunks can never produce verified citations; citation checks force ABSTAIN.",
     }
 
@@ -70,6 +77,8 @@ def audit_forms(path=SEED_FORMS_PATH):
     forms = data.get("forms", [])
     missing_body = []
     by_class = {}
+    not_yet = []
+    legacy = []
     for f in forms:
         cls = f.get("classification", "UNKNOWN")
         by_class[cls] = by_class.get(cls, 0) + 1
@@ -80,12 +89,18 @@ def audit_forms(path=SEED_FORMS_PATH):
                 "code": f.get("code"), "name": f.get("name"),
                 "classification": cls, "category": f.get("category"),
             })
+        if f.get("not_yet_issued"):
+            not_yet.append({"code": f.get("code"), "name": f.get("name")})
+        if f.get("legacy_template"):
+            legacy.append({"code": f.get("code"), "name": f.get("name")})
     return {
         "source": os.path.basename(path),
         "forms_total": len(forms),
         "by_classification": by_class,
         "official_bodies_registered": len(forms) - len(missing_body),
         "missing_official_bodies": missing_body,
+        "forms_not_yet_issued": not_yet,
+        "forms_legacy_template": legacy,
         "online_platform_caveat": data.get("online_platform_caveat"),
         "fail_closed_impact": "Without registered official form bodies/hashes, release-ready legal form output is blocked; drafts remain structural/labelled.",
     }
@@ -136,15 +151,28 @@ def blockers(report):
     corpus = report["corpus"]
     forms = report["forms"]
     if not rules["transition_policy_confirmed"]:
-        b.append("Transition policy unconfirmed (GPPB guidance / legal officer decision required per transaction context).")
+        b.append(
+            "Transition policy unconfirmed: rule proposed from Circular 01-2025 "
+            "Sec. 5.1, awaiting legal officer confirmation."
+        )
     if rules["rules_unverified"]:
         b.append(f"{len(rules['rules_unverified'])} unverified rule(s) present; fail closed unless explicitly allowed.")
     if rules["placeholder_values"]:
         b.append(f"{len(rules['placeholder_values'])} placeholder UNVERIFIED rule value(s) must be confirmed.")
     if corpus["unverified_chunks"]:
         b.append(f"{len(corpus['unverified_chunks'])} unverified corpus chunk(s) cannot be cited.")
+    missing = corpus.get("source_text_missing") or []
+    if missing:
+        ids = ", ".join(c.get("chunk_id") if isinstance(c, dict) else str(c) for c in missing)
+        b.append(f"source text missing: {ids}")
     if forms["missing_official_bodies"]:
         b.append(f"{len(forms['missing_official_bodies'])} form(s) lack registered official bodies/hashes; release-ready output blocked.")
+    if forms.get("forms_not_yet_issued"):
+        codes = ", ".join(f["code"] for f in forms["forms_not_yet_issued"])
+        b.append(f"not yet issued: cannot be registered ({codes})")
+    if forms.get("forms_legacy_template"):
+        codes = ", ".join(f["code"] for f in forms["forms_legacy_template"])
+        b.append(f"legacy RA 9184 template(s): {codes}")
     b.append("External confirmations required: DPIA/RA 10173/NPC, e-sign/wet-ink basis, PhilGEPS approach, GPPB online-form authorization, official form bodies, full verified corpus, real model+benchmark+human-gated training.")
     return b
 
@@ -169,7 +197,7 @@ def render_worklist(report):
         f"**Generated from report:** {report['generated_at']} (prototype). `ready_for_production` (data/config checks only): **{str(report['ready_for_production']).lower()}**.",
         "",
         "## 1. Transition policy / regime selection [HUMAN/EXTERNAL]",
-        "- [ ] **Owner: Legal/BAC Secretariat.** Obtain/record GPPB guidance on RA 9184 vs RA 12009 applicability during the transitory period (IRR RA 12009 Sec. 113; GPPB Res. 03-2025 context noted in `seed_rules.json`).",
+        "- [ ] **Owner: Legal/BAC Secretariat.** Confirm the Circular 01-2025 Sec. 5.1 publication-date rule encoded in `seed_rules.json` (status PROPOSED_PENDING_LEGAL_OFFICER). Until confirmed, `suggest_regime()` stays advisory.",
         "- [ ] Until confirmed: `suggest_regime()` remains `AMBIGUOUS` where applicable; **legal officer must choose regime explicitly per transaction** with recorded `legal_basis_note`. Do not auto-select.",
         "- [ ] When confirmed: update transition policy/rules data with named approver, authority citation, effective dates; keep versioned as-of behavior.",
         "",

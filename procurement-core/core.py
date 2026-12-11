@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import tempfile
 import threading
@@ -137,6 +138,51 @@ def read_limited(readable, max_bytes, *, label="body"):
     return data
 
 
+_ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_PUBLICATION_KINDS = {"ITB", "RFQ", "REI"}
+_TRANSITION_HASH_SKIP = {"shipped_hash"}
+
+
+_MIN_SECRET_LEN = 32
+
+
+def validate_secret_token(raw, env_name) -> str:
+    """Validate an adapter/upstream token. Never include the value in errors."""
+    if raw is None:
+        raise CoreError(
+            f"{env_name} is required; set a non-empty ASCII token "
+            f"of at least {_MIN_SECRET_LEN} characters"
+        )
+    if not isinstance(raw, str) or not raw.strip() or raw != raw.strip():
+        raise CoreError(
+            f"{env_name} is empty or has surrounding whitespace"
+        )
+    if any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        raise CoreError(
+            f"{env_name} must not contain whitespace or control characters"
+        )
+    try:
+        raw.encode("ascii")
+    except UnicodeEncodeError:
+        raise CoreError(f"{env_name} must be ASCII") from None
+    lower = raw.lower()
+    if (raw.startswith("CHANGE_ME") or lower.startswith("change_me")
+            or "placeholder" in lower or "changeme" in lower):
+        raise CoreError(
+            f"{env_name} looks like a placeholder; set a real secret"
+        )
+    if len(raw) < _MIN_SECRET_LEN:
+        raise CoreError(
+            f"{env_name} must be at least {_MIN_SECRET_LEN} characters"
+        )
+    return raw
+
+
+def require_adapter_token() -> str:
+    """Return PROCEMP_ADAPTER_TOKEN or raise. Never include the value in errors."""
+    return validate_secret_token(os.environ.get(ADAPTER_TOKEN_ENV), ADAPTER_TOKEN_ENV)
+
+
 def adapter_auth_headers(headers=None):
     """Attach Authorization: Bearer from PROCEMP_ADAPTER_TOKEN (client → adapter)."""
     out = dict(headers or {})
@@ -155,6 +201,7 @@ def upstream_auth_headers(headers=None):
     out = dict(headers or {})
     token = os.environ.get(UPSTREAM_TOKEN_ENV) or None
     if token:
+        token = validate_secret_token(token, UPSTREAM_TOKEN_ENV)
         out["Authorization"] = "Bearer " + token
     return out
 
@@ -175,10 +222,25 @@ def _connect(path: str) -> sqlite3.Connection:
     return conn
 
 
+def _ensure_form_flag_columns(conn):
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(form_registry)").fetchall()}
+    if not cols:
+        return
+    if "not_yet_issued" not in cols:
+        conn.execute(
+            "ALTER TABLE form_registry ADD COLUMN not_yet_issued INTEGER NOT NULL DEFAULT 0"
+        )
+    if "legacy_template" not in cols:
+        conn.execute(
+            "ALTER TABLE form_registry ADD COLUMN legacy_template INTEGER NOT NULL DEFAULT 0"
+        )
+
+
 def init_db(path: str = ":memory:", seed: bool = True) -> sqlite3.Connection:
     conn = _connect(path)
     with open(SCHEMA_PATH, "r", encoding="utf-8") as fh:
         conn.executescript(fh.read())
+    _ensure_form_flag_columns(conn)
     if seed:
         load_seed(conn)
         load_forms(conn)
@@ -186,14 +248,76 @@ def init_db(path: str = ":memory:", seed: bool = True) -> sqlite3.Connection:
     return conn
 
 
+def _transition_payload(note):
+    if isinstance(note, dict):
+        return dict(note)
+    try:
+        parsed = json.loads(note)
+        if isinstance(parsed, dict):
+            return parsed
+    except (TypeError, ValueError, json.JSONDecodeError):
+        pass
+    return {"legacy_note": note}
+
+
+def _transition_rule_hash(payload) -> str:
+    body = {k: payload[k] for k in payload if k not in _TRANSITION_HASH_SKIP}
+    return sha256_text(canonical(body))
+
+
+def _seed_transition_rule_hash() -> str:
+    with open(SEED_PATH, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    return _transition_rule_hash(_transition_payload(data["transition_policy"]["note"]))
+
+
+def _transition_policy_confirmed(status, payload) -> bool:
+    """True only when status is CONFIRMED and the rule hash still matches the shipped seed."""
+    if status != "CONFIRMED" or not payload:
+        return False
+    computed = _transition_rule_hash(payload)
+    stored = payload.get("shipped_hash")
+    if not stored or stored != computed:
+        return False
+    try:
+        shipped = _seed_transition_rule_hash()
+    except (OSError, json.JSONDecodeError, KeyError, TypeError):
+        return False
+    return stored == shipped
+
+
+def _write_transition_policy(conn, status, payload):
+    payload = dict(payload)
+    payload["shipped_hash"] = _transition_rule_hash(payload)
+    conn.execute(
+        "INSERT OR REPLACE INTO transition_policy (id, status, note) VALUES (1, ?, ?)",
+        (status, canonical(payload)),
+    )
+    return payload["shipped_hash"]
+
+
 def load_seed(conn: sqlite3.Connection, path: str = SEED_PATH) -> None:
     with open(path, "r", encoding="utf-8") as fh:
         data = json.load(fh)
     ts = now()
-    conn.execute(
-        "INSERT OR REPLACE INTO transition_policy (id, status, note) VALUES (1, ?, ?)",
-        (data["transition_policy"]["status"], data["transition_policy"]["note"]),
-    )
+    pol = data["transition_policy"]
+    payload = _transition_payload(pol["note"])
+    shipped_hash = _transition_rule_hash(payload)
+    existing = conn.execute(
+        "SELECT status, note FROM transition_policy WHERE id = 1"
+    ).fetchone()
+    keep_confirmed = False
+    if existing and existing["status"] == "CONFIRMED":
+        stored = _transition_payload(existing["note"])
+        if stored.get("shipped_hash") == shipped_hash:
+            keep_confirmed = True
+        else:
+            append_event(conn, "SYSTEM", "TRANSITION_POLICY_RESET", "seed", "SYSTEM", {
+                "reason": "shipped transition rule JSON changed; confirmation cleared",
+                "previous_status": existing["status"],
+            })
+    if not keep_confirmed:
+        _write_transition_policy(conn, pol["status"], payload)
     for snap in data["corpus_snapshots"]:
         conn.execute(
             "INSERT OR REPLACE INTO corpus_snapshot "
@@ -229,13 +353,16 @@ def load_forms(conn: sqlite3.Connection, path: str = SEED_FORMS_PATH) -> None:
         conn.execute(
             "INSERT OR REPLACE INTO form_registry "
             "(code, name, classification, category, applies_to, required_fields, "
-            " official_file_hash, official_file_version, body_available, verified, source, note) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            " official_file_hash, official_file_version, body_available, verified, source, note, "
+            " not_yet_issued, legacy_template) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (form["code"], form["name"], form["classification"], form["category"],
              canonical(form["applies_to"]), canonical(form["required_fields"]),
              form.get("official_file_hash"), form.get("official_file_version"),
              int(form.get("body_available", False)), int(form.get("verified", False)),
-             data["source"], form.get("note")),
+             data["source"], form.get("note"),
+             int(bool(form.get("not_yet_issued", False))),
+             int(bool(form.get("legacy_template", False)))),
         )
 
 
@@ -345,13 +472,158 @@ def has_event(conn, tx_id, event_type) -> bool:
 
 # ---------------------------------------------------------------- rules
 
-def suggest_regime(conn, as_of) -> dict:
-    """Fails closed until GPPB transition guidance is configured."""
+def _parse_publication_date(value):
+    if isinstance(value, str):
+        if not _ISO_DATE.match(value):
+            return None
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            return None
+    iso = getattr(value, "isoformat", None)
+    if callable(iso):
+        try:
+            text = iso()
+        except Exception:
+            return None
+        if isinstance(text, str) and len(text) >= 10:
+            return _parse_publication_date(text[:10])
+    return None
+
+
+def suggest_regime(conn, publication_date, *, publication_kind=None,
+                   prior_publication_dates=None) -> dict:
+    """Advisory regime suggestion from Circular 01-2025 Sec. 5.1. Never auto-selects."""
     row = conn.execute("SELECT status, note FROM transition_policy WHERE id = 1").fetchone()
-    if row and row["status"] == "CONFIRMED":
-        return {"regime": row["note"], "source": "transition_policy"}
-    return {"regime": "AMBIGUOUS", "reason": row["note"] if row else "no policy",
-            "action": "legal officer must choose the regime explicitly"}
+    policy_status = row["status"] if row else "MISSING"
+    payload = _transition_payload(row["note"]) if row else {}
+    citations = payload.get("citations") or [
+        "GPPB Circular 01-2025 Sec. 5.1",
+        "GPPB Circular 01-2025 Sec. 2.3",
+        "GPPB Circular 01-2025 Sec. 5.4",
+        "IRR of RA 12009 Sec. 113.1",
+    ]
+    cutoff = _parse_publication_date(payload.get("cutoff_date") or "2025-02-25")
+    base = {
+        "policy_status": policy_status,
+        "requires_human_confirmation": True,
+        "approved_by": "LEGAL_OFFICER_REQUIRED",
+        "basis": list(citations),
+        "source": "transition_policy",
+    }
+
+    def abstain(reason, extra=None):
+        out = dict(base)
+        out.update({
+            "regime": "AMBIGUOUS", "proposed_regime": None,
+            "decision": "ABSTAIN", "reason": reason,
+            "action": "legal officer must choose the regime explicitly",
+        })
+        if extra:
+            out.update(extra)
+        return out
+
+    if cutoff is None:
+        return abstain("transition policy cutoff_date is unparseable")
+
+    parsed = _parse_publication_date(publication_date)
+    if parsed is None:
+        return abstain("publication_date must be a real calendar date in YYYY-MM-DD form")
+    if publication_kind not in _PUBLICATION_KINDS:
+        return abstain(
+            "GPPB Circular 01-2025 Secs. 2.3/5.1 give no reckoning date for a "
+            "procurement with no published ITB/RFQ/REI; the legal officer chooses explicitly"
+        )
+    dates = [parsed]
+    if prior_publication_dates:
+        for item in prior_publication_dates:
+            prior = _parse_publication_date(item)
+            if prior is None:
+                return abstain("prior_publication_dates contains an invalid date")
+            dates.append(prior)
+    unique = set(dates)
+    before = {d for d in unique if d < cutoff}
+    after = {d for d in unique if d > cutoff}
+    on = {d for d in unique if d == cutoff}
+    if on or (before and after):
+        if on and not before and not after:
+            return abstain(
+                "publication on the 2025-02-25 effectivity boundary: Circular 01-2025 "
+                "Sec. 5.1 says 'published prior to' that date; the hour of effectivity "
+                "is not stated, so this one-day boundary is left to the legal officer"
+            )
+        return abstain(
+            "prior publications straddle or sit on the 2025-02-25 cut-off; "
+            "Circular 01-2025 is silent on mixed publication"
+        )
+    earliest = min(unique)
+    if earliest < cutoff:
+        proposed = payload.get("before_cutoff_regime") or "RA9184_2016IRR"
+    else:
+        proposed = payload.get("on_or_after_cutoff_regime") or "RA12009_IRR"
+    confirmed = _transition_policy_confirmed(policy_status, payload)
+    if policy_status == "CONFIRMED" and not confirmed:
+        policy_status = "TAMPERED"
+        base["policy_status"] = policy_status
+        return abstain(
+            "confirmed transition policy hash does not match the shipped rule; "
+            "treated as unconfirmed (legal officer must re-confirm)"
+        )
+    reason = (
+        "rule encoded, awaiting legal officer confirmation"
+        if not confirmed
+        else "proposed from GPPB Circular 01-2025 Sec. 5.1"
+    )
+    if proposed == "RA9184_2016IRR":
+        reason += (
+            "; warning: the legacy RA9184_2016IRR ruleset's rules are unverified "
+            "placeholders and every rule read fails closed"
+        )
+    out = dict(base)
+    out.update({
+        "proposed_regime": proposed,
+        "decision": "PROPOSED",
+        "reason": reason,
+        "action": "legal officer must choose the regime explicitly" if not confirmed
+        else "human-confirmed transition rule",
+    })
+    out["regime"] = proposed if confirmed else "AMBIGUOUS"
+    return out
+
+
+def confirm_transition_policy(conn, legal_officer_id, confirmation_note):
+    """Named legal officer confirms the shipped Circular 01-2025 publication-date rule."""
+    if not legal_officer_id or not str(legal_officer_id).strip():
+        raise CoreError("legal_officer_id (a named legal officer) is required")
+    if not confirmation_note or not str(confirmation_note).strip():
+        raise CoreError("confirmation_note is required")
+    row = conn.execute("SELECT status, note FROM transition_policy WHERE id = 1").fetchone()
+    if not row:
+        raise CoreError("no transition policy is loaded")
+    payload = _transition_payload(row["note"])
+    computed = _transition_rule_hash(payload)
+    stored = payload.get("shipped_hash")
+    try:
+        shipped = _seed_transition_rule_hash()
+    except (OSError, json.JSONDecodeError, KeyError, TypeError):
+        raise CoreError(
+            "cannot read the shipped transition rule; refusing confirmation"
+        ) from None
+    if not stored or stored != computed or stored != shipped:
+        raise CoreError(
+            "stored transition rule JSON does not match the shipped hash; "
+            "refusing confirmation"
+        )
+    conn.execute(
+        "UPDATE transition_policy SET status=? WHERE id=1",
+        ("CONFIRMED",),
+    )
+    return append_event(conn, "SYSTEM", "TRANSITION_POLICY_CONFIRMED",
+                        legal_officer_id, "LEGAL_OFFICER", {
+                            "note": confirmation_note,
+                            "rule_hash": stored,
+                            "confirmed_at": now(),
+                        })
 
 
 def resolve_rules(conn, as_of, regime) -> dict:
@@ -574,6 +846,12 @@ def create_transaction(conn, *, regime, posting_date, mode, award_criterion=None
         raise CoreError("legal_basis_note is required: a human must state why this regime applies")
     if stage not in STAGES:
         raise CoreError(f"unknown stage '{stage}' (valid: {', '.join(STAGES)})")
+    policy_usable = True
+    pol = conn.execute("SELECT status, note FROM transition_policy WHERE id = 1").fetchone()
+    if pol:
+        policy_usable = _transition_policy_confirmed(
+            pol["status"], _transition_payload(pol["note"])
+        )
     resolved = resolve_rules(conn, posting_date, regime)
     _validate_tx_context(resolved, mode, award_criterion)
     tx_id = uid()
@@ -597,6 +875,7 @@ def create_transaction(conn, *, regime, posting_date, mode, award_criterion=None
         "corpus_snapshot_id": resolved["corpus_snapshot_id"], "mode": mode,
         "award_criterion": award_criterion, "posting_date": posting_date,
         "legal_basis_note": legal_basis_note,
+        "transition_policy_confirmed": bool(policy_usable),
     })
     return tx_id
 
@@ -888,9 +1167,13 @@ def _jsonable(value):
     return value
 
 
-def _table_checksum(conn, table) -> str:
+def _table_columns(conn, table):
+    return [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+
+
+def _table_checksum(conn, table, cols=None) -> str:
     """Order-independent SHA-256 of canonical row payloads (not just COUNT(*))."""
-    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+    cols = list(cols) if cols is not None else _table_columns(conn, table)
     if not cols:
         return sha256_text("[]")
     collist = ",".join(cols)
@@ -917,8 +1200,11 @@ def reconcile_table_counts(source_conn, target_conn, tables=None) -> dict:
     for table in tables:
         src = source_conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         tgt = target_conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-        src_sum = _table_checksum(source_conn, table)
-        tgt_sum = _table_checksum(target_conn, table)
+        src_cols = _table_columns(source_conn, table)
+        tgt_colset = set(_table_columns(target_conn, table))
+        common = [c for c in src_cols if c in tgt_colset]
+        src_sum = _table_checksum(source_conn, table, common)
+        tgt_sum = _table_checksum(target_conn, table, common)
         counts[table] = {
             "source": src, "target": tgt,
             "checksum_source": src_sum, "checksum_target": tgt_sum,
@@ -934,7 +1220,9 @@ def reconcile_table_counts(source_conn, target_conn, tables=None) -> dict:
 def _copy_table_rows(source_conn, target, table) -> None:
     if not _table_exists(source_conn, table):
         raise CoreError(f"source table {table} is missing")
-    cols = [r[1] for r in source_conn.execute(f"PRAGMA table_info({table})").fetchall()]
+    src_cols = _table_columns(source_conn, table)
+    tgt_colset = set(_table_columns(target, table))
+    cols = [c for c in src_cols if c in tgt_colset]
     if not cols:
         raise CoreError(f"source table {table} has no columns")
     collist = ",".join(cols)
@@ -946,6 +1234,83 @@ def _copy_table_rows(source_conn, target, table) -> None:
         f"INSERT INTO {table} ({collist}) VALUES ({placeholders})",
         [tuple(r[c] for c in cols) for r in rows],
     )
+
+
+def _apply_form_registry_seed_overlay(conn) -> None:
+    """Apply seed form flags and missing seed rows after a schema-evolving copy.
+
+    Old-schema sources lack not_yet_issued/legacy_template and the newer PR /
+    BAC_RESOLUTION rows. Copying common columns would default those flags to 0
+    and omit the new codes, which would make NOTICE_OF_AWARD registerable.
+    Fail closed if the overlay cannot be applied and verified.
+    """
+    _ensure_form_flag_columns(conn)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(form_registry)").fetchall()}
+    if "not_yet_issued" not in cols or "legacy_template" not in cols:
+        raise CoreError(
+            "migrate() cannot apply form registry flags; columns missing after copy"
+        )
+    if not os.path.isfile(SEED_FORMS_PATH):
+        raise CoreError("form registry seed is missing; migrate() fails closed")
+    try:
+        with open(SEED_FORMS_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise CoreError("form registry seed is unreadable; migrate() fails closed") from exc
+    forms = data.get("forms")
+    if not forms:
+        raise CoreError("form registry seed has no forms; migrate() fails closed")
+    source = data.get("source") or "seed"
+    for form in forms:
+        code = form.get("code")
+        if not code:
+            raise CoreError("form registry seed row is missing code; migrate() fails closed")
+        nyi = int(bool(form.get("not_yet_issued", False)))
+        legacy = int(bool(form.get("legacy_template", False)))
+        existing = conn.execute(
+            "SELECT code FROM form_registry WHERE code=?", (code,)
+        ).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE form_registry SET not_yet_issued=?, legacy_template=? WHERE code=?",
+                (nyi, legacy, code),
+            )
+            if nyi:
+                conn.execute(
+                    "UPDATE form_registry SET verified=0, body_available=0, "
+                    "official_file_hash=NULL, official_file_version=NULL WHERE code=?",
+                    (code,),
+                )
+        else:
+            conn.execute(
+                "INSERT INTO form_registry "
+                "(code, name, classification, category, applies_to, required_fields, "
+                " official_file_hash, official_file_version, body_available, verified, "
+                " source, note, not_yet_issued, legacy_template) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (form["code"], form["name"], form["classification"], form["category"],
+                 canonical(form["applies_to"]), canonical(form["required_fields"]),
+                 form.get("official_file_hash"), form.get("official_file_version"),
+                 int(form.get("body_available", False)), int(form.get("verified", False)),
+                 source, form.get("note"), nyi, legacy),
+            )
+    for form in forms:
+        code = form["code"]
+        row = conn.execute(
+            "SELECT not_yet_issued, legacy_template FROM form_registry WHERE code=?",
+            (code,),
+        ).fetchone()
+        if not row:
+            raise CoreError(
+                f"migrate() overlay failed to seed form {code}; refusing replace"
+            )
+        want_nyi = int(bool(form.get("not_yet_issued", False)))
+        want_legacy = int(bool(form.get("legacy_template", False)))
+        if int(row["not_yet_issued"]) != want_nyi or int(row["legacy_template"]) != want_legacy:
+            raise CoreError(
+                f"migrate() overlay failed to apply registry flags for {code}; "
+                "refusing replace"
+            )
 
 
 def migrate(source_conn, target_path, actor_id="it-admin", overwrite=False) -> dict:
@@ -989,6 +1354,7 @@ def migrate(source_conn, target_path, actor_id="it-admin", overwrite=False) -> d
         counts = reconcile_table_counts(source_conn, target)
         if not counts["ok"]:
             raise MigrationMismatch(counts["mismatches"])
+        _apply_form_registry_seed_overlay(target)
         report = verify_chain(target)
         append_event(target, "SYSTEM", "MIGRATION_VERIFIED", actor_id, "IT", {
             "source_events": len(rows), "chain_ok": report["ok"],

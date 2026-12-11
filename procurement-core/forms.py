@@ -33,6 +33,21 @@ def _form(conn, code):
     return row
 
 
+def _form_flags(row):
+    keys = row.keys() if hasattr(row, "keys") else []
+    nyi = bool(row["not_yet_issued"]) if "not_yet_issued" in keys else False
+    legacy = bool(row["legacy_template"]) if "legacy_template" in keys else False
+    if nyi:
+        label = "NOT YET ISSUED BY GPPB"
+    elif legacy:
+        label = "LEGACY RA 9184 TEMPLATE - NOT AN RA 12009 FORM"
+    elif row["verified"]:
+        label = "OFFICIAL BODY REGISTERED"
+    else:
+        label = "NOT REGISTERED"
+    return nyi, legacy, label
+
+
 def list_forms(conn, classification=None, mode=None):
     rows = conn.execute("SELECT * FROM form_registry ORDER BY code").fetchall()
     result = []
@@ -42,18 +57,28 @@ def list_forms(conn, classification=None, mode=None):
         applies = json.loads(r["applies_to"])
         if mode and "*" not in applies and mode not in applies:
             continue
+        nyi, legacy, label = _form_flags(r)
         result.append({
             "code": r["code"], "name": r["name"],
             "classification": r["classification"], "category": r["category"],
             "official_body_registered": bool(r["verified"]),
             "required_fields": json.loads(r["required_fields"]),
+            "not_yet_issued": nyi,
+            "legacy_template": legacy,
+            "label": label,
         })
     return result
 
 
 def register_official_form(conn, code, file_hash, version, approver):
     """A named human registers the official form body. Fails closed until then."""
-    _form(conn, code)
+    form = _form(conn, code)
+    nyi, _, _ = _form_flags(form)
+    if nyi:
+        raise CoreError(
+            f"no official body exists yet for {code} (not_yet_issued); "
+            "clearing the flag requires a seed change by a human"
+        )
     if not file_hash or not version or not approver:
         raise CoreError("file_hash, version and approver are all required")
     conn.execute(
@@ -94,17 +119,30 @@ def _validate_fields(form, approved_fields):
 
 
 def _build_structural_body(form, tx, required, values, source_refs, release_ready):
+    nyi, legacy, label = _form_flags(form)
+    if nyi:
+        banner = ("STRUCTURAL DRAFT - NOT YET ISSUED BY GPPB - "
+                  "NOT A LEGAL FORM - NOT FOR RELEASE")
+    elif legacy:
+        banner = ("DRAFT - UNSIGNED - HUMAN SIGNATURE REQUIRED - "
+                  "LEGACY RA 9184 TEMPLATE - NOT AN RA 12009 FORM"
+                  if release_ready else
+                  "STRUCTURAL DRAFT - LEGACY RA 9184 TEMPLATE - NOT AN RA 12009 FORM")
+    elif not release_ready:
+        banner = "STRUCTURAL DRAFT - NOT A LEGAL FORM - NOT FOR RELEASE"
+    else:
+        banner = "DRAFT - UNSIGNED - HUMAN SIGNATURE REQUIRED"
     lines = [
-        "STRUCTURAL DRAFT - NOT A LEGAL FORM - NOT FOR RELEASE" if not release_ready
-        else "DRAFT - UNSIGNED - HUMAN SIGNATURE REQUIRED",
+        banner,
         "",
         f"Form: {form['code']} - {form['name']}",
         f"Classification: {form['classification']} (GPPB Resolution No. 03-2025)",
+        f"Label: {label}",
         f"Transaction: {tx['number']}",
         f"Regime / ruleset: {tx['regime']} / {tx['ruleset_version']}",
         f"Official form body: "
         + (f"registered ({form['official_file_version']}, {form['official_file_hash'][:16]}...)"
-           if form["verified"] else "NOT REGISTERED - release blocked"),
+           if form["verified"] and not nyi else "NOT REGISTERED - release blocked"),
         "",
         "-" * 60,
     ]
@@ -132,6 +170,12 @@ def render_draft(conn, tx_id, form_code, approved_fields, created_by="drafting-a
     applies = json.loads(form["applies_to"])
     if "*" not in applies and tx["mode"] not in applies:
         raise CoreError(f"form {form_code} does not apply to mode {tx['mode']}")
+    nyi, legacy, _ = _form_flags(form)
+    if nyi and for_release:
+        raise CoreError(
+            f"{form_code} is not yet issued by GPPB; cannot produce a "
+            "release-ready document (fail closed)"
+        )
     if for_release and not form["verified"]:
         raise CoreError(
             f"official body for {form_code} is not registered; cannot produce a "

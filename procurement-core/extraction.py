@@ -1,4 +1,4 @@
-"""Step 6: OCR / extraction adapter — where the fine-tuned Qwen2.5-3B plugs in.
+"""Step 6: OCR / extraction adapter — where a locally configured base model plugs in.
 
 The model is a *field extractor*, never a decision maker. It returns typed fields,
 per-field confidence and evidence spans. This module validates its output strictly
@@ -25,6 +25,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
@@ -33,8 +34,9 @@ from datetime import date
 from core import (
     CoreError, PolicyBlocked, adapter_auth_headers, append_event, canonical,
     get_tx, has_event, now, sha256_text, submit_verdict, _connect,
-    read_limited, MAX_RESPONSE_BYTES,
+    read_limited, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 )
+from model_config import get_model_version_label
 from checker import evaluate_submission
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -198,12 +200,12 @@ class StubBackend(ExtractionBackend):
 
 class LocalHTTPBackend(ExtractionBackend):
     """Calls a locally-hosted inference server. Loopback only — never an
-    external or cloud AI API. Point this at your Qwen2.5-3B fine-tune served by
-    llama.cpp / vLLM / Ollama on the workstation or the VPS."""
+    external or cloud AI API. Point this at the configured base model served by
+    llama.cpp / vLLM / Ollama / LM Studio on the workstation or the VPS."""
     def __init__(self, url="http://127.0.0.1:8080/extract", model_version=None,
                  timeout=30):
         self.url = url
-        self.model_version = model_version or "qwen2.5-3b-ft-procurement-v1"
+        self.model_version = model_version or get_model_version_label()
         self.timeout = timeout
         self._assert_loopback(url)
 
@@ -232,8 +234,13 @@ class LocalHTTPBackend(ExtractionBackend):
             "pages": pages,
             "options": {"temperature": 0, "strict_json_schema": True},
         }
+        encoded = canonical(payload).encode("utf-8")
+        if len(encoded) > MAX_REQUEST_BYTES:
+            raise ExtractionError(
+                f"extraction request exceeds {MAX_REQUEST_BYTES} bytes"
+            )
         req = urllib.request.Request(
-            self.url, data=canonical(payload).encode("utf-8"),
+            self.url, data=encoded,
             headers=adapter_auth_headers({"Content-Type": "application/json"}),
             method="POST",
         )
@@ -242,6 +249,13 @@ class LocalHTTPBackend(ExtractionBackend):
                 body = read_limited(
                     resp, MAX_RESPONSE_BYTES, label="extraction response"
                 ).decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                raise ExtractionError(
+                    "adapter returned 401 unauthorized; set PROCEMP_ADAPTER_TOKEN "
+                    "identically on client and adapter"
+                ) from exc
+            raise ExtractionError(f"local extraction server error: {exc}") from exc
         except Exception as exc:
             raise ExtractionError(f"local extraction server error: {exc}") from exc
         try:
@@ -457,8 +471,9 @@ def extract_pdf(conn, tx_id, checklist, pdf_path, backend, *,
             shutil.rmtree(workdir, ignore_errors=True)
 
 
-def valid_stub_response(model_version="qwen2.5-3b-ft-procurement-v1"):
+def valid_stub_response(model_version=None):
     """A clean model response, used by tests and the demo."""
+    model_version = model_version or get_model_version_label()
     return {
         "model_version": model_version,
         "documents": {
@@ -521,7 +536,8 @@ def main(argv=None):
     p.add_argument("--language", default="eng", help="e.g. eng, fil, or eng+fil")
     p.add_argument("--dpi", type=int, default=300)
     p.add_argument("--url", help="local loopback model endpoint (e.g. http://127.0.0.1:8080/extract)")
-    p.add_argument("--model-version", default="qwen2.5-3b-ft-procurement-v1")
+    p.add_argument("--model-version", default=None,
+                   help="overrides PROCEMP_MODEL_VERSION_LABEL / tier default")
     p.add_argument("--timeout", type=int, default=120)
     p.add_argument("--stub", action="store_true",
                    help="dry run with a built-in stub response; NO model is called")

@@ -83,7 +83,7 @@ def sample_verdict(resolved, **overrides):
         missing_documents=[], invalid_documents=[], notes=[],
         evidence_spans=[{"field": "omnibus.notarized", "page": 4}],
         rule_citations=[{"section": "IRR RA 12009 Sec. 59.1", "verified": True}],
-        model_version="qwen2.5-3b-ft-2026-10-01",
+        model_version="qwen3-5-9b-procurement-v1",
         ruleset_version=resolved["ruleset_version"],
         corpus_snapshot_id=resolved["corpus_snapshot_id"],
         prompt_hash=sha256_text("prompt-v1"),
@@ -496,10 +496,16 @@ class FormTests(unittest.TestCase):
         self.assertEqual(get_tx(self.conn, self.tx)["stage"], "EVALUATION")
 
     def test_registered_official_form_allows_release_draft(self):
-        register_official_form(self.conn, "NOTICE_OF_AWARD", "a" * 64,
-                               "GPPB-03-2025-NOA-v1", "bac-secretariat-01")
-        draft = render_draft(self.conn, self.tx, "NOTICE_OF_AWARD", noa_fields(),
-                             for_release=True)
+        # NOTICE_OF_AWARD is not_yet_issued (WO-B); a STANDARD form can still be registered.
+        register_official_form(self.conn, "APP", "a" * 64,
+                               "GPPB-03-2025-APP-v1", "bac-secretariat-01")
+        draft = render_draft(self.conn, self.tx, "APP", {
+            "approved_by": "bac-secretariat-01",
+            "values": {"pe_name": "Synthetic PE", "fiscal_year": "2026",
+                       "approved_by": "hope-01", "approval_date": "2026-01-15"},
+            "source_refs": {"pe_name": "synthetic", "fiscal_year": "synthetic",
+                            "approved_by": "synthetic", "approval_date": "synthetic"},
+        }, for_release=True)
         self.assertEqual(draft["status"], DRAFT_UNSIGNED)
         self.assertIn("UNSIGNED", draft["body"])
 
@@ -542,7 +548,8 @@ class ExtractionTests(unittest.TestCase):
     def test_valid_extraction_passes_with_ocr_evidence(self):
         verdict, result = self._run(valid_stub_response())
         self.assertEqual(verdict["decision"], "PASS")
-        self.assertEqual(verdict["model_version"], "qwen2.5-3b-ft-procurement-v1")
+        from model_config import get_model_version_label
+        self.assertEqual(verdict["model_version"], get_model_version_label())
         self.assertEqual(verdict["rules_engine_version"], "rules-engine-1.0-no-llm")
         self.assertFalse(result.violations)
         self.assertTrue(any("page" in s for s in verdict["evidence_spans"]))

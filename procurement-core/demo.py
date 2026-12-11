@@ -18,9 +18,11 @@ from core import (
 def main():
     conn = init_db(":memory:")
 
-    print("1. Regime suggestion (before GPPB transition guidance)")
-    print("  ", suggest_regime(conn, "2026-11-05")["regime"],
-          "- legal officer must choose explicitly\n")
+    print("1. Regime suggestion (Circular 01-2025 proposal; pending legal officer)")
+    sug = suggest_regime(conn, "2026-11-05", publication_kind="RFQ")
+    print("   regime:", sug["regime"], "| proposed:", sug.get("proposed_regime"),
+          "| status:", sug.get("policy_status"),
+          "- legal officer must confirm; never auto-selects\n")
 
     r = resolve_rules(conn, "2026-11-05", "RA12009_IRR")
     print("2. Resolved rules for a 2026 transaction")

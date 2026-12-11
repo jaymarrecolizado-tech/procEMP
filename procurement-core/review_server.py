@@ -35,6 +35,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from core import CoreError, _connect, append_event, canonical, now
+from forms import list_forms
 from ops_tls import (
     add_security_headers, add_tls_arguments, build_tls_context, scheme_for,
     wrap_server,
@@ -692,7 +693,35 @@ def _items_rows(prefix, rows, defaults):
     return "".join(out)
 
 
-def render_draft_form(result=None, error=None, auth_token=None):
+def _form_registry_labels_html(conn):
+    """Legacy / not-yet-issued labels come from the live form registry."""
+    if conn is None:
+        return ""
+    nyi, legacy = [], []
+    for form in list_forms(conn):
+        code = html.escape(str(form.get("code") or ""))
+        if not code:
+            continue
+        if form.get("not_yet_issued"):
+            nyi.append(code)
+        elif form.get("legacy_template"):
+            legacy.append(code)
+    parts = []
+    if nyi:
+        parts.append(
+            f"{', '.join(nyi)} are <strong>NOT YET ISSUED BY GPPB</strong>"
+        )
+    if legacy:
+        parts.append(
+            f"{', '.join(legacy)} are "
+            f"<strong>LEGACY RA 9184 TEMPLATE - NOT AN RA 12009 FORM</strong>"
+        )
+    if not parts:
+        return ""
+    return " Form registry labels: " + "; ".join(parts) + "."
+
+
+def render_draft_form(result=None, error=None, auth_token=None, conn=None):
     """End-user drafting form: transaction parameters -> full SVP chain PDFs.
     Defaults are the fictional demo scenario; every value is editable."""
     d = _DRAFT_DEFAULTS
@@ -728,7 +757,8 @@ def render_draft_form(result=None, error=None, auth_token=None):
       Resolution → PO) with computed amounts and ledger-issued numbers. A words/figures mismatch,
       fund-cluster drift, award to a non-lowest bidder or broken references <strong>blocks PDF rendering</strong>.
       Supplier bid amounts are human-entered canvass data — the system never invents prices. Every page is
-      watermarked <strong>AI-ASSISTED DRAFT</strong> — not an official form until approved and signed.</span>
+      watermarked <strong>AI-ASSISTED DRAFT</strong> — not an official form until approved and signed.
+      {_form_registry_labels_html(conn)}</span>
     </div>
     <form method="post" action="/draft">{_token_field(auth_token)}
       <div class="two-col">
@@ -966,7 +996,7 @@ def make_handler(conn, *, auth_token=None, tls=False, drafts_dir="./drafts"):
                     result = DRAFT_RESULTS.get(params.get("generated") or "")
                     self._send(200, render_draft_form(
                         result=result, error=params.get("err"),
-                        auth_token=auth_token))
+                        auth_token=auth_token, conn=conn))
                 elif parsed.path == "/draft-file":
                     result = DRAFT_RESULTS.get(params.get("pr") or "")
                     name = os.path.basename(params.get("name") or "")

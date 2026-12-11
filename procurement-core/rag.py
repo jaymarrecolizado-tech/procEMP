@@ -9,9 +9,8 @@ Pure-stdlib BM25 + exact section-number boost. Dense retrieval is an optional
 pluggable backend (no embedding model is bundled): StubEmbedding (hashing,
 wiring tests), TfidfEmbedding (deterministic TF-IDF prototype, intermediate
 step), or HTTPEmbedding (opt-in, loopback-only OpenAI-compatible
-/v1/embeddings; nomic-class English-leaning intermediate step, NOT the
-production embedding). bge-m3/multilingual-e5 served locally remain the
-production target. Retrieval stays deterministic-by-default; the neural
+/v1/embeddings; default embedder from model_config, NOT a production
+embedding). Retrieval stays deterministic-by-default; the neural
 backend never changes fail-closed citation verification. A citation is only
 `verified=true` when the chunk exists in the pinned snapshot, is verified, is
 not superseded, is in force on the posting date, and its passage hash is intact.
@@ -31,8 +30,9 @@ from collections import Counter
 
 from core import (
     CoreError, append_event, canonical, get_tx, now, sha256_text, uid,
-    read_limited, MAX_RESPONSE_BYTES,
+    read_limited, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
 )
+from model_config import get_embedding_model
 
 STOPWORDS = {
     "the", "a", "an", "and", "or", "of", "to", "in", "for", "is", "are",
@@ -52,7 +52,39 @@ def _section_numbers(text):
     found = set(re.findall(r"\b\d+(?:\.\d+)+\b", text))
     for match in re.findall(r"\bsec\.?\s*(\d+(?:\.\d+)*)\b", text, flags=re.I):
         found.add(match)
+    for match in re.findall(r"§\s*(\d+(?:\.\d+)*)", text):
+        found.add(match)
+    if re.search(r"\bannex\s*a\b", text, flags=re.I):
+        found.add("Annex A")
     return found
+
+
+def _named_issuance(section_ref):
+    """Return a token identifying a named issuance, or None if unnamed."""
+    text = str(section_ref)
+    if re.search(r"circular\s*(?:no\.?\s*)?06-2026", text, flags=re.I):
+        return "06-2026"
+    if re.search(r"circular\s*(?:no\.?\s*)?01-2025", text, flags=re.I):
+        return "01-2025"
+    if re.search(r"resolution\s*(?:no\.?\s*)?12-2025", text, flags=re.I):
+        return "12-2025"
+    if re.search(r"resolution\s*(?:no\.?\s*)?03-2025", text, flags=re.I):
+        return "03-2025"
+    if re.search(r"\bIRR\b", text, flags=re.I) or re.search(r"\bRA\s*No\.?\s*12009\b|\bRA\s*12009\b", text, flags=re.I):
+        return "IRR of RA 12009"
+    return None
+
+
+def _chunk_matches_issuance(row, token):
+    blob = f"{row['law']} {row['issuance_no']}"
+    if token == "IRR of RA 12009":
+        return "IRR of RA 12009" in blob
+    return token in blob
+
+
+def _is_source_text_missing(row):
+    text = row["text"] if not isinstance(row, dict) else row.get("text", "")
+    return str(text).startswith("SOURCE_TEXT_MISSING")
 
 
 def _cosine(a, b):
@@ -136,18 +168,17 @@ class HTTPEmbedding(EmbeddingBackend):
     this backend is opt-in and vector ordering is server-dependent, so citation
     verification (``AsOfRAG.verify``) is unchanged and stays authoritative.
 
-    Honest caveat: nomic-embed-text is English-leaning and this is still an
-    intermediate prototype, not the production embedding (bge-m3/multilingual-e5
-    served locally in a controlled environment). Requires a local server with the
+    Default model is ``model_config.DEFAULT_EMBEDDING_MODEL`` (overridable).
+    This is still an intermediate prototype. Requires a local server with the
     model loaded — never bundles weights.
     """
 
     def __init__(self, url="http://127.0.0.1:1234/v1/embeddings",
-                 model="text-embedding-nomic-embed-text-v1.5",
+                 model=None,
                  timeout=30, api_key=None):
         _assert_loopback(url, "embedding endpoint")
         self.url = url
-        self.model = model
+        self.model = get_embedding_model(model)
         self.timeout = timeout
         self.api_key = api_key or os.environ.get("PROCEMP_EMBEDDING_API_KEY")
         self._cache = {}
@@ -159,10 +190,31 @@ class HTTPEmbedding(EmbeddingBackend):
         texts = list(texts)
         missing = [t for t in texts if t not in self._cache]
         if missing:
-            vectors = self._request(missing)
-            for text, vec in zip(missing, vectors):
-                self._cache[text] = vec
+            for batch in self._split_batch(missing):
+                vectors = self._request(batch)
+                for text, vec in zip(batch, vectors):
+                    self._cache[text] = vec
         return [self._cache[t] for t in texts]
+
+    def _split_batch(self, texts):
+        batches = []
+        current = []
+        for text in texts:
+            probe = json.dumps({"model": self.model, "input": [text]}).encode("utf-8")
+            if len(probe) > MAX_REQUEST_BYTES:
+                raise CoreError(
+                    f"embedding input exceeds {MAX_REQUEST_BYTES} bytes"
+                )
+            trial = current + [text]
+            encoded = json.dumps({"model": self.model, "input": trial}).encode("utf-8")
+            if current and (len(trial) > 64 or len(encoded) > MAX_REQUEST_BYTES):
+                batches.append(current)
+                current = [text]
+            else:
+                current = trial
+        if current:
+            batches.append(current)
+        return batches
 
     @staticmethod
     def _request_headers(api_key):
@@ -173,8 +225,13 @@ class HTTPEmbedding(EmbeddingBackend):
 
     def _request(self, texts):
         payload = {"model": self.model, "input": texts}
+        encoded = json.dumps(payload).encode("utf-8")
+        if len(encoded) > MAX_REQUEST_BYTES:
+            raise CoreError(
+                f"embedding request exceeds {MAX_REQUEST_BYTES} bytes"
+            )
         req = urllib.request.Request(
-            self.url, data=json.dumps(payload).encode("utf-8"),
+            self.url, data=encoded,
             headers=self._request_headers(self.api_key), method="POST",
         )
         try:
@@ -275,7 +332,8 @@ class AsOfRAG:
             (tx["corpus_snapshot_id"], tx["regime"], as_of, as_of),
         ).fetchall()
         superseded = {r["supersedes"] for r in rows if r["supersedes"]}
-        return [r for r in rows if r["chunk_id"] not in superseded]
+        return [r for r in rows
+                if r["chunk_id"] not in superseded and not _is_source_text_missing(r)]
 
     # ------------------------------------------------------------ retrieval
     def retrieve(self, query, tx_id, top_k=5):
@@ -323,14 +381,34 @@ class AsOfRAG:
         numbers = _section_numbers(section_ref)
         chosen = None
         reason = None
+        issuance = _named_issuance(section_ref)
         if numbers:
             # An explicit section reference must resolve to THAT section.
             # Never satisfy it with a fuzzy match to a different rule.
-            for r in rows:
-                if r["section"] in numbers:
-                    chosen = r
-                    break
-            if chosen is None:
+            matches = [r for r in rows if r["section"] in numbers]
+            if issuance:
+                matches = [r for r in matches if _chunk_matches_issuance(r, issuance)]
+            else:
+                laws = {(r["law"], r["issuance_no"]) for r in matches}
+                if len(laws) > 1:
+                    reason = (
+                        "ambiguous section citation: the same section number exists "
+                        "in more than one issuance; name the law (fail closed)"
+                    )
+                    matches = []
+            if matches:
+                matched_sections = {str(r["section"]) for r in matches}
+                missing = [n for n in sorted(numbers) if str(n) not in matched_sections]
+                if missing:
+                    reason = (
+                        "not every named section in the citation is present in the "
+                        "pinned corpus snapshot; refusing a partial match"
+                    )
+                    matches = []
+            if matches:
+                matches.sort(key=lambda r: (-len(str(r["section"])), r["chunk_id"]))
+                chosen = matches[0]
+            elif reason is None:
                 reason = ("cited section is not present in the pinned corpus snapshot; "
                           "fuzzy fallback is refused for an explicit section citation")
         else:
