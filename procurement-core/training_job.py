@@ -34,9 +34,12 @@ from dataset import build_sft_records
 from learning import create_training_batch, register_candidate, benchmark_snapshot_hash
 from extraction import load_schema
 
-# QLoRA defaults for Qwen2.5-3B extraction SFT (operator-adjustable in plan).
+from model_config import get_extraction_model
+
+# There is no fine-tuning plan. These QLoRA defaults are unused scaffolding
+# whose base_model comes from runtime config (a base model, not a fine-tune).
 QLORA_DEFAULTS = {
-    "base_model": "Qwen2.5-3B",
+    "base_model": get_extraction_model(),
     "method": "QLoRA",
     "lora_r": 16,
     "lora_alpha": 32,

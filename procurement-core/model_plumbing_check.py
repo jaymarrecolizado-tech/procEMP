@@ -25,8 +25,9 @@ import urllib.parse
 import urllib.request
 from http.server import ThreadingHTTPServer
 
-from core import canonical, now
+from core import canonical, now, read_limited
 from extraction import ExtractionError, LocalHTTPBackend, load_schema, valid_stub_response, validate_output
+from model_config import get_model_version_label
 from training_adapter import _StubHandler, build_instruction
 
 
@@ -55,10 +56,12 @@ def _start_stub(port=0):
     return server, f"http://127.0.0.1:{bound}/extract"
 
 
-def check_endpoint(url, *, schema=None, cases=None, model_version="qwen2.5-3b-procurement-check", timeout=30):
+def check_endpoint(url, *, schema=None, cases=None, model_version=None, timeout=30):
     schema = schema or load_schema()
     cases = cases or SAMPLE_CASES
-    backend = LocalHTTPBackend(url=url, model_version=model_version, timeout=timeout)
+    backend = LocalHTTPBackend(
+        url=url, model_version=model_version or get_model_version_label(),
+        timeout=timeout)
     results = []
     latencies = []
     for case in cases:
@@ -135,7 +138,8 @@ def _http_get(url, timeout=5):
     t0 = time.time()
     try:
         with urllib.request.urlopen(url, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
+            body = read_limited(resp, 65536, label="probe response").decode(
+                "utf-8", errors="replace")
             return resp.status, round((time.time() - t0) * 1000, 1), body[:2000]
     except Exception as exc:
         raise RuntimeError(f"GET {url} failed: {exc}") from exc
@@ -229,7 +233,7 @@ def main(argv=None):
 
     p = sub.add_parser("check", help="Check an extraction endpoint against ProcEMP schema")
     p.add_argument("--url", required=True)
-    p.add_argument("--model-version", default="qwen2.5-3b-procurement-check")
+    p.add_argument("--model-version", default=None)
     p.add_argument("--timeout", type=int, default=30)
     p.add_argument("--json", action="store_true")
 

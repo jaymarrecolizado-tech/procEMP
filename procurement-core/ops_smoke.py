@@ -22,7 +22,7 @@ import json
 import os
 import urllib.request
 
-from core import _connect, now, verify_chain
+from core import _connect, now, read_limited, verify_chain
 from model_plumbing_check import _assert_loopback_url
 from rag import verify_corpus_integrity
 from readiness_report import build_report
@@ -37,7 +37,7 @@ def _check(name, ok, detail, severity="error"):
 def _health(url, timeout=DEFAULT_TIMEOUT):
     _assert_loopback_url(url, "health url")
     with urllib.request.urlopen(url, timeout=timeout) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
+        payload = json.loads(read_limited(resp, 65536, label="health response").decode("utf-8"))
     return resp.status, payload
 
 

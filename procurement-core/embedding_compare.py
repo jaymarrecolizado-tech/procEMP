@@ -6,9 +6,9 @@ loopback) for phrased and Taglish retrieval queries against the exact statute
 sections in ``seed_corpus.json``. This is a decision-support aid only:
 
 - The seed corpus contains public legal passages; nothing confidential is sent.
-- nomic-embed-text is English-leaning. A production embedding decision
-  (bge-m3 / multilingual-e5 served locally in a controlled environment) needs
-  the approved benchmark set and human verification — see
+- The default embedder is configured at runtime (``qwen3-embedding:0.6b``
+  unless PROCEMP_EMBEDDING_MODEL is set). A production embedding decision
+  needs the approved benchmark set and human verification — see
   ``procurement-review/05-data-governance-training.md``.
 - Citation verification never depends on this comparison.
 
@@ -24,13 +24,14 @@ import argparse
 import json
 import os
 
+from model_config import get_embedding_model
 from rag import HTTPEmbedding, TfidfEmbedding, tokenize
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SEED_CORPUS_PATH = os.path.join(HERE, "seed_corpus.json")
 
 DEFAULT_URL = "http://127.0.0.1:1234/v1/embeddings"
-DEFAULT_MODEL = "text-embedding-nomic-embed-text-v1.5"
+DEFAULT_MODEL = get_embedding_model()
 
 # Illustrative phrased / Taglish variants of the seed passages. Not a benchmark,
 # not a legal position — retrieval sanity checks only.

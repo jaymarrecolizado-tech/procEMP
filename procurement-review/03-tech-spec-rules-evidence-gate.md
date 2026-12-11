@@ -178,7 +178,7 @@ CREATE TABLE ledger_event (
   ],
   "confidence": 0.61,
   "decision": "ABSTAIN",
-  "model_version": "qwen2.5-3b-ft-2026-10-01",
+  "model_version": "qwen3.5:9b",
   "ruleset_version": "RA12009_IRR@2025-02",
   "corpus_snapshot_id": "…",
   "prompt_hash": "sha256:…",
@@ -243,7 +243,7 @@ resolve_rules(as_of, mode, legacy_ref, override):
   5. return {regime, ruleset_version, active corpus_snapshot_id, rules for mode}
 ```
 
-**Transition handling:** pending GPPB guidance on which law applies during the transitory period is itself a config value (`TRANSITION_POLICY`), not code. When the issuance arrives, add a new `ruleset` row and a new `corpus_snapshot`; existing transactions keep their pinned values. A transaction posted under one regime and awarded under another is flagged `CROSS_REGIME_REVIEW` and blocked until a legal officer signs off.
+**Transition handling:** GPPB Circular 01-2025 Sec. 5.1 is encoded as an advisory `TRANSITION_POLICY` proposal (publication date of ITB/RFQ/REI; cutoff 25 February 2025). Status stays `PROPOSED_PENDING_LEGAL_OFFICER` until a named legal officer confirms it. `suggest_regime()` never auto-selects a regime; `create_transaction` still requires an explicit regime and `legal_basis_note`. Existing transactions keep their pinned values. A transaction posted under one regime and awarded under another is flagged `CROSS_REGIME_REVIEW` and blocked until a legal officer signs off.
 
 ---
 

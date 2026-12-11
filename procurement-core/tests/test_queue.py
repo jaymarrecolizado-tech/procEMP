@@ -52,7 +52,7 @@ def sample_abstain_verdict(conn, tx):
         status="ABSTAIN", decision="ABSTAIN", confidence=0.4,
         missing_documents=[], invalid_documents=[], notes=["uncertain"],
         evidence_spans=[], rule_citations=[],
-        model_version="qwen2.5-3b-ft-procurement-stub",
+        model_version="qwen3-5-9b-procurement-v1",
         ruleset_version=r["ruleset_version"],
         corpus_snapshot_id=r["corpus_snapshot_id"],
         prompt_hash=sha256_text("p"),
@@ -153,9 +153,9 @@ class ReadinessTests(unittest.TestCase):
         self.assertFalse(report["ready_for_production"])
         self.assertGreater(len(report["blockers"]), 0)
         self.assertTrue(report["advisory_only"])
-        self.assertEqual(report["corpus"]["chunks_total"], 14)
-        self.assertEqual(len(report["corpus"]["unverified_chunks"]), 1)
-        self.assertEqual(report["forms"]["forms_total"], 36)
+        self.assertEqual(report["corpus"]["chunks_total"], 45)
+        self.assertEqual(len(report["corpus"]["unverified_chunks"]), 32)
+        self.assertEqual(report["forms"]["forms_total"], 38)
         self.assertEqual(report["forms"]["official_bodies_registered"], 0)
 
     def test_audit_rules_counts_unverified(self):

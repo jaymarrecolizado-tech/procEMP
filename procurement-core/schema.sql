@@ -178,7 +178,9 @@ CREATE TABLE IF NOT EXISTS form_registry (
   body_available        INTEGER NOT NULL DEFAULT 0,
   verified              INTEGER NOT NULL DEFAULT 0,
   source                TEXT NOT NULL,
-  note                  TEXT
+  note                  TEXT,
+  not_yet_issued        INTEGER NOT NULL DEFAULT 0,
+  legacy_template       INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS draft (
