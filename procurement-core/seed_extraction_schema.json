@@ -8,7 +8,8 @@
   },
   "confidence_threshold": 0.75,
   "document_types": {
-    "philgeps_registration": {"present": "bool", "valid_until": "date"},
+    "philgeps_registration": {"present": "bool", "valid_until": "date", "platinum": "bool"},
+    "mayors_business_permit": {"present": "bool", "valid_until": "date", "official_receipt_for_renewal": "bool"},
     "omnibus_sworn_statement": {"present": "bool", "signed": "bool", "notarized": "bool"},
     "bid_securing_declaration": {"present": "bool", "signed": "bool"},
     "financial_proposal": {"present": "bool", "amount": "number"},

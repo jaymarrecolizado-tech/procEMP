@@ -32,8 +32,17 @@ import json
 import os
 from datetime import date, timedelta
 
-from core import issue_number, now
+from core import (
+    CoreError, get_rule, issue_number, now, resolve_rules, svp_ceiling,
+)
 import pdf_writer as pw
+
+# PhilGEPS posting channels from IRR RA 12009 Sec. 34.3 (seed_corpus).
+_POSTING_CHANNELS = (
+    "PhilGEPS website",
+    "website of the Procuring Entity, if available",
+    "conspicuous place reserved for this purpose in the premises of the Procuring Entity",
+)
 
 UNIT_CODE = "RO2"
 
@@ -127,6 +136,57 @@ def _fmt_money(v):
     return f"{v:,.2f}"
 
 
+def _as_of_from_params(params):
+    return params.get("pr_date") or params.get("deadline_date")
+
+
+def _philgeps_posting(conn, params, abc):
+    as_of = _as_of_from_params(params)
+    regime = params.get("regime", "RA12009_IRR")
+    resolved = resolve_rules(conn, as_of, regime)
+    no_post = get_rule(conn, resolved, "SVP_NO_POSTING_MAX")
+    days = get_rule(conn, resolved, "SVP_POSTING_DAYS")
+    limit = no_post["amount"] if isinstance(no_post, dict) else no_post
+    required = abc > limit
+    return {
+        "posting_required": required,
+        "posting_days": int(days) if required else 0,
+        "posting_channels": list(_POSTING_CHANNELS) if required else [],
+        "section_ref": resolved["rules"]["SVP_NO_POSTING_MAX"]["section_ref"],
+    }
+
+
+def _enforce_entity_and_mode(conn, params, abc):
+    """Fail closed when PE type is missing; refuse DA RFQ/canvass; resolve SVP ceiling."""
+    pe_type = params.get("pe_type")
+    if not pe_type or not str(pe_type).strip():
+        raise CoreError(
+            "pe_type is required (NGA/GOCC/GFI/SUC/province/city/municipality/"
+            "barangay); fail closed"
+        )
+    mode = params.get("mode_of_procurement", "Small Value Procurement")
+    regime = params.get("regime", "RA12009_IRR")
+    as_of = _as_of_from_params(params)
+    income_class = params.get("income_class")
+    if mode == "Direct Acquisition":
+        resolved = resolve_rules(conn, as_of, regime)
+        da_max = get_rule(conn, resolved, "DIRECT_ACQUISITION_MAX")
+        limit = da_max["amount"] if isinstance(da_max, dict) else da_max
+        section = resolved["rules"]["DIRECT_ACQUISITION_MAX"]["section_ref"]
+        if abc > limit:
+            raise CoreError(
+                f"Direct Acquisition ABC {abc:,.0f} exceeds {limit:,.0f} ({section})"
+            )
+        raise CoreError(
+            "Direct Acquisition must not produce an RFQ or canvass "
+            f"({section})"
+        )
+    ceiling = None
+    if mode == "Small Value Procurement":
+        ceiling = svp_ceiling(conn, regime, pe_type, income_class, as_of=as_of)
+    return ceiling
+
+
 def _fmt_peso(v):
     return f"PHP {_fmt_money(v)}"
 
@@ -139,14 +199,16 @@ def draft_chain(conn, params):
     `file_hint`; report carries violations/notes from validate_chain().
     """
     mode = params.get("mode_of_procurement", "Small Value Procurement")
+    items = [dict(it) for it in params["items"]]
+    total, item_violations = compute_items(items)
+    ceiling = _enforce_entity_and_mode(conn, params, total)
+    posting = _philgeps_posting(conn, params, total)
     year = int(params["deadline_date"][:4])
     pr_no = issue_number(conn, "PR", UNIT_CODE, year)
     rfq_no = issue_number(conn, "RFQ", UNIT_CODE, year)
     res_no = issue_number(conn, "RES", UNIT_CODE, year)
     po_no = issue_number(conn, "PO", UNIT_CODE, year)
 
-    items = [dict(it) for it in params["items"]]
-    total, item_violations = compute_items(items)
     purpose = params["purpose"]
 
     award = params.get("award") or {}
@@ -185,6 +247,10 @@ def draft_chain(conn, params):
             "requested_by_designation": params["requested_by"]["designation"],
             "approved_by": params["approved_by"]["name"],
             "approved_by_designation": params["approved_by"]["designation"],
+            "pe_type": params.get("pe_type", ""),
+            "income_class": params.get("income_class") or "",
+            "svp_ceiling_amount": None if ceiling is None else ceiling["amount"],
+            "svp_ceiling_section_ref": None if ceiling is None else ceiling["section_ref"],
         },
         "render": {
             "title": "PURCHASE REQUEST",
@@ -223,6 +289,11 @@ def draft_chain(conn, params):
             "bac_secretariat_head": params["secretariat_head"]["name"],
             "contact_email": params.get("contact_email", ""),
             "required_documents": params.get("required_documents", []),
+            "pe_type": params.get("pe_type", ""),
+            "income_class": params.get("income_class") or "",
+            "posting_required": posting["posting_required"],
+            "posting_days": posting["posting_days"],
+            "posting_channels": posting["posting_channels"],
             "items": [
                 {"item_no": i, "unit": it.get("unit", ""), "quantity": it.get("quantity"),
                  "description": it.get("description", ""), "abc_per_unit": it.get("unit_cost")}
@@ -236,6 +307,11 @@ def draft_chain(conn, params):
                 ("Approved Budget for the Contract (ABC):", _fmt_money(total), "End User:", params.get("end_user", "")),
                 ("Purchase Request No.:", pr_no, "Mode of Procurement:", mode),
                 ("Request for Quotation No.:", rfq_no, "Delivery Period (CD):", delivery_date or ""),
+                ("PhilGEPS posting required:",
+                 ("Yes, " + str(posting["posting_days"]) + " calendar days")
+                 if posting["posting_required"] else "No (ABC at or below posting exemption)",
+                 "Channels:",
+                 "; ".join(posting["posting_channels"]) if posting["posting_channels"] else "n/a"),
             ],
             "notice": (
                 f"Please quote your lowest price on the item/s listed below, stating the shortest "
@@ -478,6 +554,7 @@ def validate_chain(docs):
             v.append("request_for_quotation: abc != purchase_request total_amount")
         if rfq.get("pr_number_ref") != pr.get("pr_number"):
             v.append("request_for_quotation.pr_number_ref != purchase_request.pr_number")
+        _check_svp_ceiling(pr, rfq, v)
         return {"ok": not v, "violations": v, "notes": notes}
     po_total, po_v = compute_items([dict(i) for i in po["items"]])
     v += [f"purchase_order: {x}" for x in po_v]
@@ -549,7 +626,28 @@ def validate_chain(docs):
     if dv and pd_ and dv < pd_:
         v.append("delivery date is before the PO date")
 
+    _check_svp_ceiling(pr, rfq, v)
     return {"ok": not v, "violations": v, "notes": notes}
+
+
+def _check_svp_ceiling(pr, rfq, v):
+    mode = rfq.get("mode_of_procurement") or pr.get("mode_of_procurement") or ""
+    if mode != "Small Value Procurement":
+        return
+    if not pr.get("pe_type"):
+        v.append("pe_type is required to apply the SVP ceiling; fail closed")
+        return
+    ceiling = pr.get("svp_ceiling_amount")
+    if ceiling is None:
+        v.append("SVP ceiling could not be resolved; fail closed (IRR RA 12009 Sec. 34)")
+        return
+    abc = pr.get("total_amount")
+    if abc is not None and round(abc, 2) > round(ceiling, 2):
+        section = pr.get("svp_ceiling_section_ref") or "IRR RA 12009 Sec. 34"
+        v.append(
+            f"ABC {abc:,.0f} exceeds the applicable SVP ceiling of "
+            f"{ceiling:,.0f} ({section})"
+        )
 
 
 # ------------------------------------------------------------- rendering
@@ -744,6 +842,7 @@ def _demo_params():
     return {
         "entity_name": "Department of Information and Communications Technology",
         "header_address": "Regional Office 02 - Sample Address, Sample City",
+        "pe_type": "NGA",
         "end_user": "DICT Regional Office 02",
         "office_section": "END-USER UNIT",
         "responsibility_center_code": "0100000000000000",
@@ -819,7 +918,7 @@ def main(argv=None):
         return 0
     if args.cmd == "demo":
         from core import init_db
-        conn = init_db(args.db, seed=False)
+        conn = init_db(args.db, seed=True)
         try:
             docs, report = draft_chain(conn, _demo_params())
         finally:

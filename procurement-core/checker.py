@@ -35,6 +35,83 @@ def _field(doc, name):
     return True, doc[name]
 
 
+def _is_true(value):
+    """True only for the boolean True — not 'true', 'false', 1, or None."""
+    return value is True
+
+
+CIRC_06_2026_PERMIT_REF = "GPPB Circular 06-2026 §4.3.2"
+
+
+def _philgeps_platinum(documents):
+    phil = documents.get("philgeps_registration")
+    if not isinstance(phil, dict) or phil.get("status") == "UNREADABLE":
+        return False
+    return _is_true(phil.get("present")) and _is_true(phil.get("platinum"))
+
+
+def _eval_mayors_permit_circ_06_2026(key, doc, documents, as_of,
+                                    missing, invalid, notes, spans, abstain):
+    """Mayor's/Business Permit under GPPB Circular 06-2026 §4.3.2.
+
+    An expired permit is acceptable with an official receipt for the
+    renewal application. A PhilGEPS Platinum certificate may substitute
+    for the permit.
+    """
+    if _philgeps_platinum(documents):
+        spans.append({"field": "philgeps_registration.platinum", "value": True})
+        notes.append(
+            "Mayor's/Business Permit satisfied by PhilGEPS Platinum certificate "
+            f"({CIRC_06_2026_PERMIT_REF})"
+        )
+        return
+    if doc is None:
+        missing.append(key)
+        notes.append(f"{key}: not submitted")
+        return
+    if isinstance(doc, dict) and doc.get("status") == "UNREADABLE":
+        abstain.append(f"{key}: document unreadable, cannot determine contents")
+        return
+    ok, present = _field(doc, "present")
+    if not ok:
+        abstain.append(f"{key}.present: field not extracted")
+        return
+    if not present:
+        missing.append(key)
+        notes.append(f"{key}: marked not present")
+        return
+    ok, val = _field(doc, "valid_until")
+    if not ok:
+        abstain.append(f"{key}.valid_until: field not extracted")
+        return
+    expiry = _as_date(val)
+    if expiry is None:
+        abstain.append(f"{key}.valid_until: unparseable date {val!r}")
+        return
+    if as_of is None:
+        abstain.append(
+            f"{key}.valid_until: as_of date missing or unparseable; "
+            "cannot determine expiry"
+        )
+        return
+    if expiry < as_of:
+        or_ok, or_val = _field(doc, "official_receipt_for_renewal")
+        if or_ok and _is_true(or_val):
+            spans.append({"field": f"{key}.valid_until", "value": val})
+            spans.append({"field": f"{key}.official_receipt_for_renewal", "value": True})
+            notes.append(
+                "expired Mayor's/Business Permit accepted with official receipt "
+                f"for the renewal application ({CIRC_06_2026_PERMIT_REF})"
+            )
+            return
+        invalid.append(key)
+        notes.append(f"{key}: expired on {expiry.isoformat()}")
+        spans.append({"field": f"{key}.valid_until", "value": val})
+        return
+    spans.append({"field": f"{key}.present", "value": True})
+    spans.append({"field": f"{key}.valid_until", "value": val})
+
+
 def evaluate_submission(conn, tx_id, checklist, extracted, actor_id="rules-engine",
                         evidence_map=None, extraction_meta=None, citation_resolver=None):
     """checklist: BAC-approved per-transaction required-document list.
@@ -51,7 +128,11 @@ def evaluate_submission(conn, tx_id, checklist, extracted, actor_id="rules-engin
     if get_rule(conn, resolved, "CHECKLIST_AUTHORITY") != "BAC_APPROVED_PER_TRANSACTION":
         raise CoreError("checklist authority is not configured for this regime")
 
-    as_of = _as_date(extracted.get("as_of") or tx["posting_date"])
+    raw_as_of = extracted.get("as_of")
+    if raw_as_of is None or (isinstance(raw_as_of, str) and not str(raw_as_of).strip()):
+        as_of = None
+    else:
+        as_of = _as_date(raw_as_of)
     documents = extracted.get("documents", {})
     missing, invalid, notes, spans, citations, abstain = [], [], [], [], [], []
 
@@ -67,6 +148,12 @@ def evaluate_submission(conn, tx_id, checklist, extracted, actor_id="rules-engin
         else:
             citations.append({"section": ref, "verified": True,
                               "source": "BAC_APPROVED_CHECKLIST"})
+        checks = item.get("checks", [{"type": "present"}])
+        if any(c.get("type") == "circ_06_2026_s4_3_2" for c in checks):
+            _eval_mayors_permit_circ_06_2026(
+                key, documents.get(key), documents, as_of,
+                missing, invalid, notes, spans, abstain)
+            continue
         if key not in documents:
             missing.append(key)
             notes.append(f"{key}: not submitted")
@@ -115,7 +202,12 @@ def evaluate_submission(conn, tx_id, checklist, extracted, actor_id="rules-engin
                 expiry = _as_date(val)
                 if expiry is None:
                     abstain.append(f"{key}.valid_until: unparseable date {val!r}")
-                elif as_of and expiry < as_of:
+                elif as_of is None:
+                    abstain.append(
+                        f"{key}.valid_until: as_of date missing or unparseable; "
+                        "cannot determine expiry"
+                    )
+                elif expiry < as_of:
                     invalid.append(key)
                     notes.append(f"{key}: expired on {expiry.isoformat()}")
                     spans.append({"field": f"{key}.valid_until", "value": val})

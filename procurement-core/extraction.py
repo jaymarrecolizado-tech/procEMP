@@ -31,8 +31,9 @@ from dataclasses import dataclass, field
 from datetime import date
 
 from core import (
-    CoreError, PolicyBlocked, append_event, canonical, get_tx, has_event,
-    now, sha256_text, submit_verdict, _connect,
+    CoreError, PolicyBlocked, adapter_auth_headers, append_event, canonical,
+    get_tx, has_event, now, sha256_text, submit_verdict, _connect,
+    read_limited, MAX_RESPONSE_BYTES,
 )
 from checker import evaluate_submission
 
@@ -233,11 +234,14 @@ class LocalHTTPBackend(ExtractionBackend):
         }
         req = urllib.request.Request(
             self.url, data=canonical(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"}, method="POST",
+            headers=adapter_auth_headers({"Content-Type": "application/json"}),
+            method="POST",
         )
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                body = resp.read().decode("utf-8")
+                body = read_limited(
+                    resp, MAX_RESPONSE_BYTES, label="extraction response"
+                ).decode("utf-8")
         except Exception as exc:
             raise ExtractionError(f"local extraction server error: {exc}") from exc
         try:

@@ -734,6 +734,8 @@ def render_draft_form(result=None, error=None, auth_token=None):
       <div class="two-col">
         <fieldset class="step-card"><legend>Step 1 · Transaction</legend>
           {_field("Purpose / Project Title", "purpose", d["purpose"], required=True, size=60)}
+          {_field("Procuring entity type (NGA/GOCC/GFI/SUC/province/city/municipality/barangay)", "pe_type", "", required=True)}
+          {_field("LGU income class (if LGU)", "income_class", d.get("income_class", ""))}
           {_field("End User", "end_user", d["end_user"])}
           {_field("Office/Section", "office", d["office_section"])}
           {_field("Responsibility Center Code", "rc_code", d["responsibility_center_code"])}
@@ -837,7 +839,7 @@ def handle_draft_post(conn, form, drafts_dir):
     """Build params from the form, draft the chain, render PDFs, record the
     ledger event. Returns a result dict for the form page. Raises CoreError
     on missing required fields; render failures (validation) propagate."""
-    missing = [k for k in ("purpose", "pr_date", "deadline_date", "actor_id")
+    missing = [k for k in ("purpose", "pr_date", "deadline_date", "actor_id", "pe_type")
                if not _f(form, k)]
     if missing:
         raise CoreError("missing required fields: " + ", ".join(missing))
@@ -852,6 +854,8 @@ def handle_draft_post(conn, form, drafts_dir):
         "responsibility_center_code": _f(form, "rc_code"),
         "fund_cluster": _f(form, "fund_cluster"),
         "purpose": _f(form, "purpose"),
+        "pe_type": _f(form, "pe_type"),
+        "income_class": _f(form, "income_class") or None,
         "mode_of_procurement": "Small Value Procurement",
         "pr_date": _f(form, "pr_date"),
         "deadline_date": _f(form, "deadline_date"),

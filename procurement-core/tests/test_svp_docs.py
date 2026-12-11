@@ -31,7 +31,7 @@ from svp_documents import (
 
 
 def make_chain():
-    conn = init_db(":memory:", seed=False)
+    conn = init_db(":memory:", seed=True)
     docs, report = draft_chain(conn, _demo_params())
     conn.close()
     return docs, report
