@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import tempfile
 import threading
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -17,6 +18,33 @@ from datetime import date, datetime, timedelta, timezone
 TZ = timezone(timedelta(hours=8))
 GENESIS_HASH = "0" * 64
 ABSTAIN_THRESHOLD = 0.75
+MAX_REQUEST_BYTES = 2 * 1024 * 1024
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+ADAPTER_TOKEN_ENV = "PROCEMP_ADAPTER_TOKEN"
+UPSTREAM_TOKEN_ENV = "PROCEMP_UPSTREAM_TOKEN"
+
+# Tables copied by migrate(), excluding singleton transition_policy (copied
+# separately) and sqlite internals.
+MIGRATE_TABLES = (
+    "ruleset", "rule", "corpus_snapshot", "corpus_chunk", "form_registry",
+    "proc_tx", "stage_gate", "signoff", "number_sequence", "issued_number",
+    "document", "verdict", "draft", "sealed_folder",
+    "contract_terms", "milestone", "variation_order",
+    "correction", "citation_feedback", "benchmark_case",
+    "training_batch", "model_version", "eval_run",
+    "review_item", "review_action", "ledger_event",
+)
+
+_GENERAL_PE_TYPES = {"nga", "gocc", "gfi", "suc"}
+_LGU_PE_TYPES = {"province", "city", "municipality"}
+_INCOME_CLASS_ALIASES = {
+    "1": "1st", "1st": "1st", "first": "1st",
+    "2": "2nd", "2nd": "2nd", "second": "2nd",
+    "3": "3rd", "3rd": "3rd", "third": "3rd",
+    "4": "4th", "4th": "4th", "fourth": "4th",
+    "5": "5th", "5th": "5th", "fifth": "5th",
+    "6": "6th", "6th": "6th", "sixth": "6th",
+}
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCHEMA_PATH = os.path.join(HERE, "schema.sql")
@@ -53,6 +81,36 @@ class UnverifiedRuleError(CoreError):
     pass
 
 
+class MigrationMismatch(CoreError):
+    """Raised when source and target row counts or checksums differ after a copy."""
+
+    def __init__(self, mismatches):
+        self.mismatches = mismatches
+        parts = []
+        count_mismatch = False
+        checksum_mismatch = False
+        for item in mismatches:
+            if isinstance(item, dict):
+                src, tgt = item["source"], item["target"]
+                ck_ok = item.get("checksum_match", True)
+                if src != tgt:
+                    count_mismatch = True
+                if ck_ok is False:
+                    checksum_mismatch = True
+                extra = "" if ck_ok else " checksum mismatch"
+                parts.append(f"{item['table']}: source={src} target={tgt}{extra}")
+            else:
+                parts.append(str(item))
+                count_mismatch = True
+        if checksum_mismatch and not count_mismatch:
+            prefix = "checksum mismatch: "
+        elif count_mismatch and checksum_mismatch:
+            prefix = "row-count and checksum mismatch: "
+        else:
+            prefix = "row-count mismatch: "
+        super().__init__(prefix + "; ".join(parts))
+
+
 class PolicyBlocked(CoreError):
     pass
 
@@ -67,6 +125,38 @@ def canonical(obj) -> str:
 
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def read_limited(readable, max_bytes, *, label="body"):
+    """Read at most max_bytes from a file-like object. Fail closed if larger."""
+    data = readable.read(max_bytes + 1)
+    if data is None:
+        return b""
+    if len(data) > max_bytes:
+        raise CoreError(f"{label} exceeds {max_bytes} bytes")
+    return data
+
+
+def adapter_auth_headers(headers=None):
+    """Attach Authorization: Bearer from PROCEMP_ADAPTER_TOKEN (client → adapter)."""
+    out = dict(headers or {})
+    token = os.environ.get(ADAPTER_TOKEN_ENV) or None
+    if token:
+        out["Authorization"] = "Bearer " + token
+    return out
+
+
+def upstream_auth_headers(headers=None):
+    """Attach Authorization: Bearer from PROCEMP_UPSTREAM_TOKEN (adapter → model).
+
+    Never forwards PROCEMP_ADAPTER_TOKEN. If UPSTREAM_TOKEN is unset, no
+    Authorization header is sent to the upstream model server.
+    """
+    out = dict(headers or {})
+    token = os.environ.get(UPSTREAM_TOKEN_ENV) or None
+    if token:
+        out["Authorization"] = "Bearer " + token
+    return out
 
 
 def uid() -> str:
@@ -302,6 +392,80 @@ def get_rule(conn, resolved, key, allow_unverified=False):
             f"confirm with BAC Secretariat before use ({entry['section_ref']})"
         )
     return entry["value"]
+
+
+def _norm_pe_type(pe_type):
+    if not pe_type or not isinstance(pe_type, str) or not pe_type.strip():
+        raise UnverifiedRuleError(
+            "procuring-entity type is missing; fail closed "
+            "(NGA/GOCC/GFI/SUC/province/city/municipality/barangay)"
+        )
+    return pe_type.strip().lower()
+
+
+def _norm_income_class(income_class):
+    if income_class is None or str(income_class).strip() == "":
+        return None
+    raw = str(income_class).strip().lower()
+    raw = raw.replace("-class", "").replace(" class", "").strip()
+    klass = _INCOME_CLASS_ALIASES.get(raw)
+    if klass is None:
+        raise UnverifiedRuleError(
+            f"unknown LGU income class {income_class!r}; fail closed "
+            "(IRR RA 12009 Sec. 34.2 has no row for this class — ask GPPB-TSO)"
+        )
+    return klass
+
+
+def svp_ceiling(conn, regime, pe_type, income_class=None, as_of=None) -> dict:
+    """Applicable SVP ceiling for a procuring entity. Fail closed on 6th class
+    or unknown class (IRR RA 12009 Sec. 34.2 has no 6th-class row)."""
+    as_of = as_of or date.today().isoformat()
+    resolved = resolve_rules(conn, as_of, regime)
+    pe = _norm_pe_type(pe_type)
+    if pe in _GENERAL_PE_TYPES:
+        value = get_rule(conn, resolved, "SVP_THRESHOLD")
+        return {
+            "amount": value["amount"] if isinstance(value, dict) else value,
+            "currency": value.get("currency", "PHP") if isinstance(value, dict) else "PHP",
+            "section_ref": resolved["rules"]["SVP_THRESHOLD"]["section_ref"],
+            "pe_type": pe,
+        }
+    if pe == "barangay":
+        table = get_rule(conn, resolved, "SVP_CEILING_LGU")
+        return {
+            "amount": table["barangay"],
+            "currency": "PHP",
+            "section_ref": resolved["rules"]["SVP_CEILING_LGU"]["section_ref"],
+            "pe_type": pe,
+        }
+    if pe in _LGU_PE_TYPES:
+        klass = _norm_income_class(income_class)
+        if klass is None:
+            raise UnverifiedRuleError(
+                f"income_class is required for LGU type {pe_type!r}; fail closed "
+                "(IRR RA 12009 Sec. 34.2)"
+            )
+        if klass == "6th":
+            raise UnverifiedRuleError(
+                "IRR RA 12009 Sec. 34.2 has no 6th-class row; fail closed — ask GPPB-TSO"
+            )
+        table = get_rule(conn, resolved, "SVP_CEILING_LGU")
+        by_type = table.get(pe) if isinstance(table, dict) else None
+        if not isinstance(by_type, dict) or klass not in by_type:
+            raise UnverifiedRuleError(
+                f"no verified SVP ceiling for {pe}/{klass} (IRR RA 12009 Sec. 34.2); fail closed"
+            )
+        return {
+            "amount": by_type[klass],
+            "currency": "PHP",
+            "section_ref": resolved["rules"]["SVP_CEILING_LGU"]["section_ref"],
+            "pe_type": pe,
+            "income_class": klass,
+        }
+    raise UnverifiedRuleError(
+        f"unknown procuring-entity type {pe_type!r}; fail closed"
+    )
 
 
 def _normalize_posting_date(value):
@@ -675,44 +839,175 @@ def export_folder(conn, tx_id) -> dict:
     }}
 
 
-def migrate(source_conn, target_path, actor_id="it-admin") -> dict:
-    """Local -> VPS: copy preserving seq/hashes, then verify the chain on the target."""
-    if os.path.exists(target_path):
-        os.remove(target_path)
-    target = init_db(target_path, seed=False)
-    with open(SEED_PATH, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
-    target.execute("INSERT INTO transition_policy (id,status,note) VALUES (1,?,?)",
-                   (data["transition_policy"]["status"], data["transition_policy"]["note"]))
-    for table in ("ruleset", "rule", "corpus_snapshot", "corpus_chunk", "form_registry", "proc_tx",
-                  "stage_gate", "signoff", "number_sequence", "issued_number",
-                  "document", "verdict", "draft", "sealed_folder",
-                  "contract_terms", "milestone", "variation_order",
-                  "correction", "citation_feedback", "benchmark_case",
-                  "training_batch", "model_version", "eval_run",
-                  "review_item", "review_action"):
-        cols = [r[1] for r in source_conn.execute(f"PRAGMA table_info({table})").fetchall()]
-        collist = ",".join(cols)
-        rows = source_conn.execute(f"SELECT {collist} FROM {table}").fetchall()
-        if rows:
-            placeholders = ",".join("?" for _ in cols)
-            target.executemany(
-                f"INSERT INTO {table} ({collist}) VALUES ({placeholders})",
-                [tuple(r[c] for c in cols) for r in rows],
-            )
-    rows = source_conn.execute(
-        "SELECT seq,event_id,tx_id,event_type,actor_id,actor_role,payload,occurred_at,prev_hash,row_hash "
-        "FROM ledger_event ORDER BY seq"
-    ).fetchall()
-    target.executemany(
-        "INSERT INTO ledger_event (seq,event_id,tx_id,event_type,actor_id,actor_role,payload,"
-        "occurred_at,prev_hash,row_hash) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        [tuple(r) for r in rows],
+def _db_file_path(conn) -> str:
+    for row in conn.execute("PRAGMA database_list"):
+        if row["name"] == "main":
+            return row["file"] or ""
+    return ""
+
+
+def _paths_are_same(path_a, path_b) -> bool:
+    if not path_a or not path_b:
+        return False
+    try:
+        return os.path.realpath(path_a) == os.path.realpath(path_b)
+    except OSError:
+        return os.path.abspath(path_a) == os.path.abspath(path_b)
+
+
+def _assert_migrate_paths(source_path, target_path, tmp_path=None):
+    if _paths_are_same(source_path, target_path):
+        raise CoreError(
+            "migrate() refuses to copy a database onto itself "
+            f"(source and target are {os.path.realpath(target_path)})"
+        )
+    if tmp_path and _paths_are_same(source_path, tmp_path):
+        raise CoreError(
+            "migrate() refuses a source that collides with the temporary copy path "
+            f"({source_path})"
+        )
+    if tmp_path and _paths_are_same(target_path, tmp_path):
+        raise CoreError(
+            "migrate() refuses a target that collides with the temporary copy path"
+        )
+
+
+def _migrate_temp_path(target_path) -> str:
+    directory = os.path.dirname(os.path.abspath(target_path)) or os.getcwd()
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix="procemp-migrate-", suffix=".db", dir=directory)
+    os.close(fd)
+    os.remove(tmp_path)
+    return tmp_path
+
+
+def _jsonable(value):
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).hex()
+    return value
+
+
+def _table_checksum(conn, table) -> str:
+    """Order-independent SHA-256 of canonical row payloads (not just COUNT(*))."""
+    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
+    if not cols:
+        return sha256_text("[]")
+    collist = ",".join(cols)
+    rows = conn.execute(f"SELECT {collist} FROM {table}").fetchall()
+    payload = sorted(
+        canonical([_jsonable(row[c]) for c in cols])
+        for row in rows
     )
-    report = verify_chain(target)
-    append_event(target, "SYSTEM", "MIGRATION_VERIFIED", actor_id, "IT", {
-        "source_events": len(rows), "chain_ok": report["ok"],
-        "head_hash": report["head_hash"], "target": os.path.basename(target_path),
-    })
-    target.close()
-    return report
+    return sha256_text("\n".join(payload))
+
+
+def _table_exists(conn, name) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+        (name,),
+    ).fetchone() is not None
+
+
+def reconcile_table_counts(source_conn, target_conn, tables=None) -> dict:
+    """Independent SELECT COUNT(*) and content checksum per table."""
+    tables = tables or MIGRATE_TABLES
+    mismatches = []
+    counts = {}
+    for table in tables:
+        src = source_conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        tgt = target_conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+        src_sum = _table_checksum(source_conn, table)
+        tgt_sum = _table_checksum(target_conn, table)
+        counts[table] = {
+            "source": src, "target": tgt,
+            "checksum_source": src_sum, "checksum_target": tgt_sum,
+        }
+        if src != tgt or src_sum != tgt_sum:
+            mismatches.append({
+                "table": table, "source": src, "target": tgt,
+                "checksum_match": src_sum == tgt_sum,
+            })
+    return {"ok": not mismatches, "counts": counts, "mismatches": mismatches}
+
+
+def _copy_table_rows(source_conn, target, table) -> None:
+    if not _table_exists(source_conn, table):
+        raise CoreError(f"source table {table} is missing")
+    cols = [r[1] for r in source_conn.execute(f"PRAGMA table_info({table})").fetchall()]
+    if not cols:
+        raise CoreError(f"source table {table} has no columns")
+    collist = ",".join(cols)
+    rows = source_conn.execute(f"SELECT {collist} FROM {table}").fetchall()
+    if not rows:
+        return
+    placeholders = ",".join("?" for _ in cols)
+    target.executemany(
+        f"INSERT INTO {table} ({collist}) VALUES ({placeholders})",
+        [tuple(r[c] for c in cols) for r in rows],
+    )
+
+
+def migrate(source_conn, target_path, actor_id="it-admin", overwrite=False) -> dict:
+    """Local -> VPS: copy to a unique temp file, reconcile, then atomic replace.
+
+    Refuses same-path copies, a source that collides with the temp path, and
+    clobbering an existing target unless overwrite=True. Temp names come from
+    mkstemp in the target directory (never target+'.tmp'). On failure the temp
+    file is deleted so no partial target remains.
+    """
+    source_path = _db_file_path(source_conn)
+    _assert_migrate_paths(source_path, target_path)
+    if os.path.exists(target_path) and not overwrite:
+        raise CoreError(
+            f"migrate() refuses to overwrite existing target {target_path}; "
+            "pass overwrite=True to replace it"
+        )
+    tmp_path = _migrate_temp_path(target_path)
+    _assert_migrate_paths(source_path, target_path, tmp_path)
+    target = None
+    try:
+        target = init_db(tmp_path, seed=False)
+        _copy_table_rows(source_conn, target, "transition_policy")
+        for table in MIGRATE_TABLES:
+            if table == "ledger_event":
+                continue
+            _copy_table_rows(source_conn, target, table)
+        if not _table_exists(source_conn, "ledger_event"):
+            raise CoreError("source table ledger_event is missing")
+        rows = source_conn.execute(
+            "SELECT seq,event_id,tx_id,event_type,actor_id,actor_role,payload,"
+            "occurred_at,prev_hash,row_hash FROM ledger_event ORDER BY seq"
+        ).fetchall()
+        if rows:
+            target.executemany(
+                "INSERT INTO ledger_event (seq,event_id,tx_id,event_type,actor_id,"
+                "actor_role,payload,occurred_at,prev_hash,row_hash) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                [tuple(r) for r in rows],
+            )
+        counts = reconcile_table_counts(source_conn, target)
+        if not counts["ok"]:
+            raise MigrationMismatch(counts["mismatches"])
+        report = verify_chain(target)
+        append_event(target, "SYSTEM", "MIGRATION_VERIFIED", actor_id, "IT", {
+            "source_events": len(rows), "chain_ok": report["ok"],
+            "head_hash": report["head_hash"], "target": os.path.basename(target_path),
+            "row_counts_ok": True,
+        })
+        target.close()
+        target = None
+        os.replace(tmp_path, target_path)
+        return report
+    except Exception:
+        if target is not None:
+            try:
+                target.close()
+            except Exception:
+                pass
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise

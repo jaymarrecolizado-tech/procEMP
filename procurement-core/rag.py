@@ -31,6 +31,7 @@ from collections import Counter
 
 from core import (
     CoreError, append_event, canonical, get_tx, now, sha256_text, uid,
+    read_limited, MAX_RESPONSE_BYTES,
 )
 
 STOPWORDS = {
@@ -178,7 +179,9 @@ class HTTPEmbedding(EmbeddingBackend):
         )
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                body = resp.read().decode("utf-8")
+                body = read_limited(
+                    resp, MAX_RESPONSE_BYTES, label="embedding response"
+                ).decode("utf-8")
         except Exception as exc:
             raise CoreError(
                 f"local embedding server error: {exc}. Start LM Studio/llama.cpp/vLLM "

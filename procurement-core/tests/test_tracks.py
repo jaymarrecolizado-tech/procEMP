@@ -64,12 +64,22 @@ class ChecklistBuilderTests(unittest.TestCase):
         self.assertEqual(verdict["decision"], "ABSTAIN")
 
     def test_svp_base_has_three_documents(self):
+        # Circ 06-2026: ABC 60,000 goods -> PhilGEPS + Mayor's permit + OSS.
+        # Bid Securing Declaration is not an SVP requirement.
         tx = new_tx(self.conn, mode="Small Value Procurement")
-        checklist = build_checklist(self.conn, tx, approved_by="bac-secretariat-01")
+        checklist = build_checklist(
+            self.conn, tx, approved_by="bac-secretariat-01",
+            abc=60_000, procurement_category="goods")
+        keys = [d["key"] for d in checklist["documents"]]
         self.assertEqual(len(checklist["documents"]), 3)
+        self.assertEqual(
+            keys, ["philgeps_registration", "mayors_business_permit",
+                   "omnibus_sworn_statement"])
+        self.assertNotIn("bid_securing_declaration", keys)
         with_fin = build_checklist(
             self.conn, tx, approved_by="bac-secretariat-01",
-            abc=2_000_000, include_financial_for_svp=True)
+            abc=60_000, procurement_category="goods",
+            include_financial_for_svp=True)
         self.assertEqual(len(with_fin["documents"]), 4)
 
     def test_legacy_regime_fails_closed(self):

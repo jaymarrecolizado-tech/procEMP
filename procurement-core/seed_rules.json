@@ -27,12 +27,12 @@
       "id": "rs-ra12009-2025-02",
       "regime": "RA12009_IRR",
       "version": "RA12009_IRR@2025-02",
-      "effective_from": "2025-02-01",
+      "effective_from": "2025-02-25",
       "effective_to": null,
       "issuance_ref": "IRR of RA 12009 (GPPB, Feb 2025) + GPPB Res. No. 03-2025",
       "checksum": "PROVISIONAL",
       "approved_by": "LEGAL_OFFICER_REQUIRED",
-      "note": "effective_from is the publication month; exact effectivity is 15 calendar days after publication (IRR Sec. 117). Confirm."
+      "note": "IRR of RA 12009 took effect 25 February 2025 (IRR Sec. 117). Legal-officer re-approval is still required before operational use."
     },
     {
       "id": "rs-ra9184-2016",
@@ -50,6 +50,8 @@
     {"ruleset_id": "rs-ra12009-2025-02", "key": "MODES", "value": ["Competitive Bidding", "Limited Source Bidding", "Competitive Dialogue", "Unsolicited Offer with Bid Matching", "Direct Contracting", "Direct Acquisition", "Repeat Order", "Small Value Procurement", "Negotiated Procurement", "Direct Sales", "Direct Procurement for Science, Technology and Innovation"], "section_ref": "IRR RA 12009 Sec. 26.1", "verified": true},
     {"ruleset_id": "rs-ra12009-2025-02", "key": "MODE_SELECTION", "value": "FIT_FOR_PURPOSE_PLUS_THRESHOLDS", "section_ref": "IRR RA 12009 Sec. 26.1, Sec. 75.2.4", "verified": true},
     {"ruleset_id": "rs-ra12009-2025-02", "key": "SVP_THRESHOLD", "value": {"amount": 2000000, "currency": "PHP", "reviewable_by": "GPPB"}, "section_ref": "IRR RA 12009 Sec. 34.1", "verified": true},
+    {"ruleset_id": "rs-ra12009-2025-02", "key": "SVP_CEILING_LGU", "value": {"province": {"1st": 2000000, "2nd": 2000000, "3rd": 2000000, "4th": 1600000, "5th": 1200000}, "city": {"1st": 2000000, "2nd": 2000000, "3rd": 1600000, "4th": 1200000, "5th": 800000}, "municipality": {"1st": 400000, "2nd": 400000, "3rd": 400000, "4th": 200000, "5th": 200000}, "barangay": 100000}, "section_ref": "IRR RA 12009 Sec. 34.2", "verified": true},
+    {"ruleset_id": "rs-ra12009-2025-02", "key": "DIRECT_ACQUISITION_MAX", "value": 200000, "section_ref": "IRR RA 12009 Sec. 32.1", "verified": true},
     {"ruleset_id": "rs-ra12009-2025-02", "key": "SVP_NO_POSTING_MAX", "value": {"amount": 200000, "currency": "PHP"}, "section_ref": "IRR RA 12009 Sec. 34.3(b), Sec. 50.3.2", "verified": true},
     {"ruleset_id": "rs-ra12009-2025-02", "key": "SVP_POSTING_DAYS", "value": 3, "section_ref": "IRR RA 12009 Sec. 34.3(b), Sec. 50.3.2", "verified": true},
     {"ruleset_id": "rs-ra12009-2025-02", "key": "SVP_MIN_INVITEES", "value": 3, "section_ref": "IRR RA 12009 Sec. 34.3(c)", "verified": true},

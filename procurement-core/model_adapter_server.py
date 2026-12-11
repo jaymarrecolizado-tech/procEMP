@@ -19,14 +19,19 @@ IMPORTANT:
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
+import os
 import re
 import sys
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from core import CoreError, canonical
+from core import (
+    CoreError, upstream_auth_headers, canonical, read_limited,
+    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, ADAPTER_TOKEN_ENV,
+)
 from extraction import load_schema, validate_output
 from training_adapter import _pages_text, build_instruction
 
@@ -173,12 +178,14 @@ class UpstreamClient:
         req = urllib.request.Request(
             url,
             data=canonical(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=upstream_auth_headers({"Content-Type": "application/json"}),
             method="POST",
         )
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                body = resp.read().decode("utf-8")
+                body = read_limited(
+                    resp, MAX_RESPONSE_BYTES, label="upstream response"
+                ).decode("utf-8")
         except Exception as exc:
             raise CoreError(f"upstream request failed: {exc}") from exc
         try:
@@ -223,43 +230,83 @@ class Adapter:
         return obj
 
 
+def _adapter_token():
+    return os.environ.get(ADAPTER_TOKEN_ENV) or None
+
+
+def _bearer_ok(headers, token):
+    """True when auth is disabled or the Bearer token matches.
+
+    Non-ASCII Authorization values are unauthorized (401), never a 500:
+    hmac.compare_digest refuses non-ASCII strings.
+    """
+    if not token:
+        return True
+    auth = (headers.get("Authorization") or "").strip()
+    if not auth:
+        return False
+    try:
+        auth_b = auth.encode("ascii")
+        expected_b = ("Bearer " + token).encode("ascii")
+    except UnicodeEncodeError:
+        return False
+    return hmac.compare_digest(auth_b, expected_b)
+
+
 def make_handler(adapter):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
             sys.stderr.write("[adapter] " + (fmt % args) + "\n")
 
-        def do_POST(self):  # noqa: N802
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length) if length else b"{}"
-                req = json.loads(raw.decode("utf-8"))
-                resp = adapter.handle(req)
-                body = canonical(resp).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-            except Exception as exc:
-                body = canonical({"error": str(exc)}).encode("utf-8")
-                self.send_response(500)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-        def do_GET(self):  # noqa: N802
-            body = canonical({
-                "status": "ok",
-                "service": "procemp-extraction-adapter",
-                "advisory_only": True,
-                "contract": "POST JSON {model_version,schema,pages,options}",
-            }).encode("utf-8")
-            self.send_response(200)
+        def _send_json(self, status, payload):
+            body = canonical(payload).encode("utf-8")
+            self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
+        def do_POST(self):  # noqa: N802
+            raw_len = self.headers.get("Content-Length", "0") or "0"
+            try:
+                length = int(raw_len)
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": "invalid Content-Length"})
+                return
+            if length < 0:
+                self._send_json(400, {"error": "invalid Content-Length"})
+                return
+            try:
+                if length > MAX_REQUEST_BYTES:
+                    self._send_json(413, {
+                        "error": "request body too large",
+                        "max_bytes": MAX_REQUEST_BYTES,
+                    })
+                    return
+                token = _adapter_token()
+                if not _bearer_ok(self.headers, token):
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
+                raw = self.rfile.read(length) if length else b"{}"
+                if len(raw) > MAX_REQUEST_BYTES:
+                    self._send_json(413, {
+                        "error": "request body too large",
+                        "max_bytes": MAX_REQUEST_BYTES,
+                    })
+                    return
+                req = json.loads(raw.decode("utf-8"))
+                resp = adapter.handle(req)
+                self._send_json(200, resp)
+            except Exception as exc:
+                self._send_json(500, {"error": str(exc)})
+
+        def do_GET(self):  # noqa: N802
+            self._send_json(200, {
+                "status": "ok",
+                "service": "procemp-extraction-adapter",
+                "advisory_only": True,
+                "contract": "POST JSON {model_version,schema,pages,options}",
+            })
 
     return Handler
 

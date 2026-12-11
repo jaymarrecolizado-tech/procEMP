@@ -160,7 +160,7 @@ class ReadinessTests(unittest.TestCase):
 
     def test_audit_rules_counts_unverified(self):
         audit = audit_rules()
-        self.assertEqual(audit["rules_total"], 20)
+        self.assertEqual(audit["rules_total"], 22)
         self.assertEqual(len(audit["rules_unverified"]), 5)
 
 
@@ -287,7 +287,7 @@ class AdapterScaffoldTests(unittest.TestCase):
         html = render_draft_form(auth_token="tok")
         self.assertIn("Generate draft chain", html)
         self.assertIn('name="purpose"', html)
-        conn = init_db(":memory:", seed=False)
+        conn = init_db(":memory:", seed=True)
         tmp = tempfile.mkdtemp(prefix="procemp-drafts-")
         form = {}
         d = _DRAFT_DEFAULTS
@@ -297,6 +297,7 @@ class AdapterScaffoldTests(unittest.TestCase):
                   "req_name", "req_desig", "app_name", "app_desig",
                   "bac_chair", "sec_head", "email", "accountant"):
             form[k] = [str(d.get(k) or "")]
+        form["pe_type"] = [d.get("pe_type") or "NGA"]
 
         def add_items(prefix, rows):
             for i, it in enumerate(rows, start=1):
@@ -343,7 +344,7 @@ class AdapterScaffoldTests(unittest.TestCase):
         import urllib.request
         from http.server import ThreadingHTTPServer
         from review_server import DRAFT_RESULTS, make_handler
-        conn = init_db(":memory:", seed=False)
+        conn = init_db(":memory:", seed=True)
         tmp = tempfile.mkdtemp(prefix="procemp-drafts-http-")
         server = ThreadingHTTPServer(("127.0.0.1", 0),
                                      make_handler(conn, auth_token="tok",
@@ -382,7 +383,8 @@ class AdapterScaffoldTests(unittest.TestCase):
                 "opening_time", "delivery_date", "place", "payment_term",
                 "req_name", "req_desig", "app_name", "app_desig", "bac_chair",
                 "sec_head", "email", "accountant")}
-            fields.update({"actor_id": "http-actor", "allow_invalid": "0"})
+            fields.update({"actor_id": "http-actor", "allow_invalid": "0",
+                           "pe_type": d.get("pe_type") or "NGA"})
             for i, it in enumerate(d["items"], start=1):
                 fields[f"item_desc_{i}"] = it.get("description", "")
                 fields[f"item_unit_{i}"] = it.get("unit", "")
