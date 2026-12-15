@@ -18,12 +18,15 @@ import json
 
 from core import (
     CoreError, canonical, uid, now, sha256_text, append_event, get_tx,
-    resolve_rules, get_rule,
+    resolve_tx_rules, get_rule,
 )
 
 FORM_SET = "GPPB-RES-03-2025-STANDARD-FORMS"
 NOT_REGISTERED = "STRUCTURAL_DRAFT_NOT_FOR_USE"
 DRAFT_UNSIGNED = "DRAFT_UNSIGNED"
+MISSING_FLAG_LABEL = (
+    "FORM FLAGS MISSING - SCHEMA UPGRADE REQUIRED (FAIL CLOSED)"
+)
 
 
 def _form(conn, code):
@@ -33,10 +36,23 @@ def _form(conn, code):
     return row
 
 
+def _flag_value_missing(row, key):
+    keys = row.keys() if hasattr(row, "keys") else []
+    if key not in keys:
+        return True
+    try:
+        val = row[key]
+    except (KeyError, IndexError, TypeError):
+        return True
+    return val is None
+
+
 def _form_flags(row):
     keys = row.keys() if hasattr(row, "keys") else []
-    nyi = bool(row["not_yet_issued"]) if "not_yet_issued" in keys else False
-    legacy = bool(row["legacy_template"]) if "legacy_template" in keys else False
+    if _flag_value_missing(row, "not_yet_issued") or _flag_value_missing(row, "legacy_template"):
+        return True, False, MISSING_FLAG_LABEL
+    nyi = bool(row["not_yet_issued"])
+    legacy = bool(row["legacy_template"])
     if nyi:
         label = "NOT YET ISSUED BY GPPB"
     elif legacy:
@@ -73,8 +89,13 @@ def list_forms(conn, classification=None, mode=None):
 def register_official_form(conn, code, file_hash, version, approver):
     """A named human registers the official form body. Fails closed until then."""
     form = _form(conn, code)
-    nyi, _, _ = _form_flags(form)
+    nyi, _, label = _form_flags(form)
     if nyi:
+        if label == MISSING_FLAG_LABEL:
+            raise CoreError(
+                f"{code}: form flags missing; schema upgrade required "
+                "(init_db or migrate); fail closed"
+            )
         raise CoreError(
             f"no official body exists yet for {code} (not_yet_issued); "
             "clearing the flag requires a seed change by a human"
@@ -163,15 +184,20 @@ def _build_structural_body(form, tx, required, values, source_refs, release_read
 def render_draft(conn, tx_id, form_code, approved_fields, created_by="drafting-assistant",
                  for_release=False):
     tx = get_tx(conn, tx_id)
-    resolved = resolve_rules(conn, tx["posting_date"], tx["regime"])
+    resolved = resolve_tx_rules(conn, tx)
     if get_rule(conn, resolved, "FORM_SET") != FORM_SET:
         raise CoreError("transaction ruleset does not resolve to the GPPB Res. 03-2025 form set")
     form = _form(conn, form_code)
     applies = json.loads(form["applies_to"])
     if "*" not in applies and tx["mode"] not in applies:
         raise CoreError(f"form {form_code} does not apply to mode {tx['mode']}")
-    nyi, legacy, _ = _form_flags(form)
+    nyi, legacy, flag_label = _form_flags(form)
     if nyi and for_release:
+        if flag_label == MISSING_FLAG_LABEL:
+            raise CoreError(
+                f"{form_code}: form flags missing; schema upgrade required "
+                "(init_db or migrate); cannot produce a release-ready document"
+            )
         raise CoreError(
             f"{form_code} is not yet issued by GPPB; cannot produce a "
             "release-ready document (fail closed)"

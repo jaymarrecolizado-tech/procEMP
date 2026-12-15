@@ -267,7 +267,8 @@ class AcceptanceTests(unittest.TestCase):
             target = os.path.join(tmp, "vps.db")
             report = migrate(self.conn, target)
             self.assertTrue(report["ok"])
-            self.assertEqual(report["events_checked"], before["events_checked"])
+            # migrate() now appends MIGRATION_VERIFIED after the copied chain
+            self.assertEqual(report["events_checked"], before["events_checked"] + 1)
             target_conn = core._connect(target)
             self.assertTrue(verify_chain(target_conn)["ok"])
             self.assertEqual(
@@ -652,7 +653,7 @@ class RAGTests(unittest.TestCase):
 
     def _insert_chunk(self, chunk_id, **overrides):
         base = dict(
-            chunk_id=chunk_id, corpus_snapshot_id="corpus-ra12009-2025-02",
+            chunk_id=chunk_id, corpus_snapshot_id="corpus-ra12009-2025-02r2",
             law="IRR of RA 12009", issuance_no="IRR of RA 12009",
             section="34.1", regime="RA12009_IRR", effective_from="2025-02-01",
             effective_to=None, supersedes=None,
@@ -751,8 +752,8 @@ class RAGTests(unittest.TestCase):
 
     def test_snapshot_activation_requires_a_human(self):
         with self.assertRaises(CoreError):
-            self.rag.activate_snapshot("corpus-ra12009-2025-02", "")
-        self.rag.activate_snapshot("corpus-ra12009-2025-02", "legal-officer-01")
+            self.rag.activate_snapshot("corpus-ra12009-2025-02r2", "")
+        self.rag.activate_snapshot("corpus-ra12009-2025-02r2", "legal-officer-01")
         self.assertEqual(self.conn.execute(
             "SELECT count(*) c FROM ledger_event WHERE event_type='CORPUS_SNAPSHOT_ACTIVATED'"
         ).fetchone()["c"], 1)
@@ -1203,7 +1204,7 @@ class LearningTests(unittest.TestCase):
             self.conn, version=version, training_batch_id=batch_id,
             q_lora_config={"base_training_set": "original-train-v1",
                            "replay_ratio": 0.3, "lora_r": 16},
-            corpus_snapshot_id="corpus-ra12009-2025-02")
+            corpus_snapshot_id="corpus-ra12009-2025-02r2")
 
     def _baseline_production(self, batch_id):
         self._candidate("model-v1", batch_id)
@@ -1353,7 +1354,7 @@ class LearningTests(unittest.TestCase):
                                       "legal-officer-01", "does-not-exist")
         result = resolve_citation_feedback(self.conn, f["feedback_id"],
                                            "legal-officer-01",
-                                           "corpus-ra12009-2025-02")
+                                           "corpus-ra12009-2025-02r2")
         self.assertEqual(result["status"], "RESOLVED")
 
     def test_learning_dashboard_and_provenance(self):

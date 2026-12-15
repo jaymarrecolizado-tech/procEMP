@@ -23,10 +23,10 @@ Fail-closed impact: Unverified rules cause UnverifiedRuleError unless explicitly
 | `rs-ra9184-2016` | `POSTING_DAYS_COMPETITIVE` | 2016 IRR Sec. 21.2 | Legacy posting periods vary by ABC; confirm. | [ ] |
 
 ## 3. Corpus (`seed_corpus.json`) [HUMAN/EXTERNAL]
-Snapshot: `corpus-ra12009-2025-02` — 14 chunks, 13 verified, 1 unverified. `verified=false` cannot produce verified citations (fail closed → ABSTAIN).
+Snapshot: `corpus-ra12009-2025-02r2` — 14 chunks, 13 verified, 1 unverified. `verified=false` cannot produce verified citations (fail closed → ABSTAIN).
 
 - [ ] **Owner: Legal/BAC Secretariat.** Replace `LEGACY-ANNEX-H-PLACEHOLDER` (RA9184_2016IRR, Annex H) with verified, verbatim/approved source text + metadata, or keep excluded and document why legacy citations are unavailable.
-- [ ] Expand to full verified GPPB/COA/issuance set needed for production scope; create a new `corpus_snapshot_id` for approved changes (never silently repin transactions).
+- [ ] Expand to full verified GPPB/COA/issuance set needed for production scope; create a new `corpus_snapshot_id` for approved changes (never silently repin transactions). Changing seed text requires a new `chunk_id` or a new `corpus_snapshot_id`.
 - [ ] Run corpus integrity/citation verification tests after updates.
 
 ## 4. Official form bodies / hashes (`seed_forms.json`) [HUMAN/EXTERNAL]

@@ -88,7 +88,7 @@ class Fix1EffectivityAndThresholds(unittest.TestCase):
             resolve_rules(self.conn, "2025-02-24", "RA12009_IRR")
         resolved = resolve_rules(self.conn, "2025-02-25", "RA12009_IRR")
         self.assertEqual(resolved["regime"], "RA12009_IRR")
-        self.assertEqual(resolved["ruleset_id"], "rs-ra12009-2025-02")
+        self.assertEqual(resolved["ruleset_id"], "rs-ra12009-2025-02r2")
 
     def test_b_svp_ceiling_lgu_and_nga_table(self):
         svp_ceiling = getattr(core, "svp_ceiling", None)

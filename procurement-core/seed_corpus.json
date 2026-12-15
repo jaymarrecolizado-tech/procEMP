@@ -1,6 +1,6 @@
 {
-  "source_note": "Verbatim excerpts from the official IRR of RA 12009 (GPPB, Feb 2025) and GPPB Resolution No. 03-2025 (14 May 2025), extracted from the official PDFs. OCR spacing and quotation marks were normalized; passage_hash is a hash of the LOCAL NORMALIZED COPY only, not of the official PDF. The official PDF remains the authoritative legal text. Chunks with verified=false are placeholders and can never be cited.",
-  "corpus_snapshot_id": "corpus-ra12009-2025-02",
+  "source_note": "Verbatim excerpts from the official IRR of RA 12009 (GPPB, Feb 2025) and GPPB Resolution No. 03-2025 (14 May 2025), extracted from the official PDFs. OCR spacing and quotation marks were normalized; passage_hash is a hash of the LOCAL NORMALIZED COPY only, not of the official PDF. The official PDF remains the authoritative legal text. Chunks with verified=false are placeholders and can never be cited. Changing seed text requires a new chunk_id or a new corpus_snapshot_id; never edit the text of an already-shipped chunk in place.",
+  "corpus_snapshot_id": "corpus-ra12009-2025-02r2",
   "chunks": [
     {
       "chunk_id": "RA12009-IRR-S7-8",

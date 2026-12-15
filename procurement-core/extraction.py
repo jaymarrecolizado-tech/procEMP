@@ -297,6 +297,47 @@ def _is_iso_date(value):
         return False
 
 
+def _norm_ws(text):
+    return re.sub(r"\s+", " ", str(text or "")).strip().casefold()
+
+
+def _page_text(pages, page_no):
+    # Page numbers must be real ints (1-based). bool, float and str are refused
+    # so True, 1.0 or "1" cannot stand in for page 1.
+    if not pages or isinstance(page_no, bool) or not isinstance(page_no, int):
+        return ""
+    idx = page_no - 1
+    if idx < 0 or idx >= len(pages):
+        return ""
+    page = pages[idx]
+    if isinstance(page, str):
+        return page
+    if isinstance(page, dict):
+        return page.get("text") or ""
+    return ""
+
+
+def _snippet_on_page(snippet, pages, page_no) -> bool:
+    needle = _norm_ws(snippet)
+    if not needle:
+        return False
+    return needle in _norm_ws(_page_text(pages, page_no))
+
+
+_PLATINUM_MIN_SNIPPET = 20
+
+
+def _platinum_evidence_ok(snippet, pages, page_no) -> bool:
+    needle = _norm_ws(snippet)
+    if len(needle) < _PLATINUM_MIN_SNIPPET:
+        return False
+    if "platinum" not in needle:
+        return False
+    if "philgeps" not in needle and "certificate" not in needle:
+        return False
+    return needle in _norm_ws(_page_text(pages, page_no))
+
+
 def validate_output(raw, schema, pages, threshold=None):
     """Strict post-hoc validation. Unknown keys are violations, not extra data."""
     threshold = schema.get("confidence_threshold", 0.75) if threshold is None else threshold
@@ -355,6 +396,14 @@ def validate_output(raw, schema, pages, threshold=None):
             if conf < threshold:
                 result.uncertain_fields.append(f"{doc_key}.{fname}: confidence {conf:.2f} < {threshold}")
                 continue
+            if fname == "platinum" and value is True:
+                ev = evidence.get(fname) if isinstance(evidence, dict) else None
+                snippet = ev.get("snippet") if isinstance(ev, dict) else None
+                page_no = ev.get("page") if isinstance(ev, dict) else None
+                if not _platinum_evidence_ok(snippet, pages, page_no):
+                    result.uncertain_fields.append(
+                        f"{doc_key}.{fname}: ungrounded evidence")
+                    continue
             clean[fname] = value
             ev = evidence.get(fname) if isinstance(evidence, dict) else None
             if isinstance(ev, dict):
@@ -424,6 +473,9 @@ def extract_and_check(conn, tx_id, checklist, pages, backend, schema=None,
 
     if not result.valid:
         return _abstain_verdict(conn, tx_id, result.violations, result, actor_id), result
+    ungrounded = [u for u in result.uncertain_fields if "ungrounded evidence" in u.lower()]
+    if ungrounded:
+        return _abstain_verdict(conn, tx_id, ungrounded, result, actor_id), result
 
     extracted = {"as_of": get_tx(conn, tx_id)["posting_date"],
                  "documents": result.documents}

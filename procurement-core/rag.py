@@ -29,8 +29,9 @@ import urllib.request
 from collections import Counter
 
 from core import (
-    CoreError, append_event, canonical, get_tx, now, sha256_text, uid,
-    read_limited, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    CoreError, append_event, canonical, chunk_in_snapshot, get_tx, now,
+    sha256_text, uid, read_limited, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    _table_exists,
 )
 from model_config import get_embedding_model
 
@@ -316,6 +317,18 @@ def _bm25(query_tokens, doc_token_lists, k1=1.5, b=0.75):
     return scores
 
 
+def _snapshot_match_sql(conn):
+    """Match a chunk to a snapshot via home column or membership mapping."""
+    if _table_exists(conn, "corpus_chunk_membership"):
+        return (
+            "(corpus_snapshot_id=? OR EXISTS ("
+            "SELECT 1 FROM corpus_chunk_membership m "
+            "WHERE m.chunk_id=corpus_chunk.chunk_id AND m.corpus_snapshot_id=?))",
+            True,
+        )
+    return "corpus_snapshot_id=?", False
+
+
 class AsOfRAG:
     def __init__(self, conn, embedding_backend=None):
         self.conn = conn
@@ -325,11 +338,18 @@ class AsOfRAG:
     def _candidates(self, tx_id):
         tx = get_tx(self.conn, tx_id)
         as_of = tx["posting_date"]
+        snap_sql, dual = _snapshot_match_sql(self.conn)
+        params = (
+            (tx["corpus_snapshot_id"], tx["corpus_snapshot_id"],
+             tx["regime"], as_of, as_of)
+            if dual else
+            (tx["corpus_snapshot_id"], tx["regime"], as_of, as_of)
+        )
         rows = self.conn.execute(
-            "SELECT * FROM corpus_chunk WHERE corpus_snapshot_id=? AND regime=? "
+            "SELECT * FROM corpus_chunk WHERE " + snap_sql + " AND regime=? "
             "AND verified=1 AND effective_from<=? "
             "AND (effective_to IS NULL OR ? < effective_to)",
-            (tx["corpus_snapshot_id"], tx["regime"], as_of, as_of),
+            params,
         ).fetchall()
         superseded = {r["supersedes"] for r in rows if r["supersedes"]}
         return [r for r in rows
@@ -447,7 +467,7 @@ class AsOfRAG:
         ).fetchone()
         if not row:
             return False, "chunk no longer exists"
-        if row["corpus_snapshot_id"] != tx["corpus_snapshot_id"]:
+        if not chunk_in_snapshot(self.conn, chunk_id, tx["corpus_snapshot_id"]):
             return False, "chunk is not in the transaction's pinned corpus snapshot"
         if row["regime"] != tx["regime"]:
             return False, "chunk regime does not match the transaction"
@@ -481,6 +501,27 @@ class AsOfRAG:
             (snapshot_id, version, regime, now(), "PENDING", approver),
         )
         for c in chunks:
+            existing = self.conn.execute(
+                "SELECT verified, text, law, issuance_no, section, regime "
+                "FROM corpus_chunk WHERE chunk_id=?",
+                (c["chunk_id"],),
+            ).fetchone()
+            if existing is not None and int(existing["verified"] or 0) == 1:
+                # Never overwrite a human-verified row or attach mismatched text.
+                same_text = existing["text"] == c.get("text")
+                same_cite = (
+                    existing["law"] == c.get("law")
+                    and existing["issuance_no"] == c.get("issuance_no")
+                    and str(existing["section"]) == str(c.get("section"))
+                    and existing["regime"] == c.get("regime", regime)
+                )
+                if same_text and same_cite:
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO corpus_chunk_membership "
+                        "(chunk_id, corpus_snapshot_id) VALUES (?,?)",
+                        (c["chunk_id"], snapshot_id),
+                    )
+                continue
             self.conn.execute(
                 "INSERT OR REPLACE INTO corpus_chunk "
                 "(chunk_id, corpus_snapshot_id, law, issuance_no, section, regime, "
@@ -490,6 +531,11 @@ class AsOfRAG:
                  regime, c["effective_from"], c.get("effective_to"), c.get("supersedes"),
                  c["source_url"], c["text"], sha256_text(c["text"]),
                  int(c.get("verified", False))),
+            )
+            self.conn.execute(
+                "INSERT OR IGNORE INTO corpus_chunk_membership "
+                "(chunk_id, corpus_snapshot_id) VALUES (?,?)",
+                (c["chunk_id"], snapshot_id),
             )
         checksum = sha256_text(canonical([c["chunk_id"] for c in chunks]))
         self.conn.execute("UPDATE corpus_snapshot SET checksum=? WHERE id=?",

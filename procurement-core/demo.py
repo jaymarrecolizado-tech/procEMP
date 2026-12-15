@@ -197,7 +197,7 @@ def main():
                        training_batch_id=batch["batch_id"],
                        q_lora_config={"base_training_set": "original-train-v1",
                                       "replay_ratio": 0.3, "lora_r": 16},
-                       corpus_snapshot_id="corpus-ra12009-2025-02")
+                       corpus_snapshot_id="corpus-ra12009-2025-02r2")
     evl = evaluate_candidate(conn, "model-v1", {
         "philgeps_registration": {"correct": 10, "total": 10},
         "omnibus_sworn_statement": {"correct": 9, "total": 10},

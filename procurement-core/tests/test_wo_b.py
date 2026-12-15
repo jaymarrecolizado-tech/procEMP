@@ -214,8 +214,10 @@ class Fix1CorpusChunks(unittest.TestCase):
 class Fix2TransitionRule(unittest.TestCase):
     def setUp(self):
         self.conn = init_db(":memory:")
+        self._prev_verifier = core.set_role_verifier(lambda i, r: True)
 
     def tearDown(self):
+        core.set_role_verifier(self._prev_verifier)
         self.conn.close()
 
     def test_T2_1_before_cutoff_rfq_proposed_legacy_ambiguous(self):
@@ -287,7 +289,8 @@ class Fix2TransitionRule(unittest.TestCase):
         with self.assertRaises(CoreError):
             confirm_transition_policy(self.conn, "officer", "")
         confirm_transition_policy(
-            self.conn, "legal-officer-synthetic-01", "synthetic test confirmation")
+            self.conn, "legal-officer-synthetic-01", "synthetic test confirmation",
+            actor_role="LEGAL_OFFICER")
         out = suggest_regime(self.conn, "2025-02-26", publication_kind="RFQ")
         self.assertEqual(out["regime"], out["proposed_regime"])
         self.assertEqual(out["regime"], "RA12009_IRR")
@@ -297,7 +300,8 @@ class Fix2TransitionRule(unittest.TestCase):
             "SELECT count(*) c FROM ledger_event "
             "WHERE event_type='TRANSITION_POLICY_CONFIRMED'").fetchone()["c"]
         confirm_transition_policy(
-            self.conn, "legal-officer-synthetic-01", "synthetic test confirmation")
+            self.conn, "legal-officer-synthetic-01", "synthetic test confirmation",
+            actor_role="LEGAL_OFFICER")
         n_after = self.conn.execute(
             "SELECT count(*) c FROM ledger_event "
             "WHERE event_type='TRANSITION_POLICY_CONFIRMED'").fetchone()["c"]
@@ -306,7 +310,8 @@ class Fix2TransitionRule(unittest.TestCase):
     def test_T2_9_load_seed_preserves_confirmed_unless_rule_changed(self):
         from core import confirm_transition_policy
         confirm_transition_policy(
-            self.conn, "legal-officer-synthetic-01", "synthetic test confirmation")
+            self.conn, "legal-officer-synthetic-01", "synthetic test confirmation",
+            actor_role="LEGAL_OFFICER")
         load_seed(self.conn)
         row = self.conn.execute(
             "SELECT status FROM transition_policy WHERE id=1").fetchone()
@@ -380,7 +385,8 @@ class Fix2TransitionRule(unittest.TestCase):
         self.assertIn("legal officer", text)
         from core import confirm_transition_policy
         confirm_transition_policy(
-            self.conn, "legal-officer-synthetic-01", "synthetic test confirmation")
+            self.conn, "legal-officer-synthetic-01", "synthetic test confirmation",
+            actor_role="LEGAL_OFFICER")
         tmp = tempfile.mkdtemp(prefix="procemp-wob-mig-")
         target = os.path.join(tmp, "dst.db")
         try:
@@ -1090,9 +1096,11 @@ class WoBRev2ReviewFixes(unittest.TestCase):
     def test_R2_tampered_confirmed_policy_is_unconfirmed_on_use(self):
         from core import confirm_transition_policy
         conn = init_db(":memory:")
+        prev = core.set_role_verifier(lambda i, r: True)
         try:
             confirm_transition_policy(
-                conn, "legal-officer-synthetic-01", "synthetic test confirmation")
+                conn, "legal-officer-synthetic-01", "synthetic test confirmation",
+                actor_role="LEGAL_OFFICER")
             ok = suggest_regime(conn, "2025-02-26", publication_kind="RFQ")
             self.assertEqual(ok["regime"], "RA12009_IRR")
             payload = json.loads(conn.execute(
@@ -1110,6 +1118,7 @@ class WoBRev2ReviewFixes(unittest.TestCase):
                 legal_basis_note="Legal officer memo: explicit regime (synthetic)")
             self.assertTrue(tx)
         finally:
+            core.set_role_verifier(prev)
             conn.close()
 
     def test_R3_placeholder_and_short_tokens_rejected(self):

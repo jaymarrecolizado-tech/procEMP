@@ -29,11 +29,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
 from datetime import date, timedelta
 
 from core import (
-    CoreError, get_rule, issue_number, now, resolve_rules, svp_ceiling,
+    CoreError, as_of_date, assert_pinned_rules_current, get_rule, get_tx, issue_number,
+    now, resolve_rules, svp_ceiling, today_manila,
 )
 import pdf_writer as pw
 
@@ -111,6 +114,47 @@ def amount_in_words(amount):
 
 # ------------------------------------------------------------ item totals
 
+_MODE_CANONICAL = {
+    "small value procurement": "Small Value Procurement",
+    "direct acquisition": "Direct Acquisition",
+}
+
+
+def normalize_procurement_mode(raw):
+    """Map a mode label to one of the two SVP-chain canonical strings.
+
+    Non-str, empty, typos, and every other RA 12009 mode (including
+    Competitive Bidding and Shopping) raise CoreError. No fuzzy match.
+    """
+    accepted = "Small Value Procurement or Direct Acquisition"
+    if not isinstance(raw, str):
+        raise CoreError(
+            f"mode_of_procurement must be {accepted}"
+        )
+    collapsed = re.sub(r"\s+", " ", raw.strip()).casefold()
+    if not collapsed:
+        raise CoreError(
+            f"mode_of_procurement must be {accepted}"
+        )
+    mapped = _MODE_CANONICAL.get(collapsed)
+    if mapped is None:
+        raise CoreError(
+            f"mode_of_procurement must be {accepted}"
+        )
+    return mapped
+
+
+def _mode_from_params(params):
+    if "mode_of_procurement" not in params:
+        return "Small Value Procurement"
+    return normalize_procurement_mode(params.get("mode_of_procurement"))
+
+
+def _reject_nonfinite_amount(value, label):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise CoreError(f"{label} must be a finite number")
+
+
 def compute_items(items):
     """Recompute per-line totals and the grand total. Returns
     (computed_total, violations). Never trusts caller-supplied line totals."""
@@ -118,8 +162,14 @@ def compute_items(items):
     for i, item in enumerate(items or [], start=1):
         qty = item.get("quantity")
         cost = item.get("unit_cost")
+        if isinstance(qty, bool) or isinstance(cost, bool):
+            violations.append(f"item {i}: quantity/unit_cost must be numbers")
+            continue
         if not isinstance(qty, (int, float)) or not isinstance(cost, (int, float)):
             violations.append(f"item {i}: quantity/unit_cost must be numbers")
+            continue
+        if not math.isfinite(qty) or not math.isfinite(cost):
+            violations.append(f"item {i}: quantity/unit_cost must be finite")
             continue
         if qty <= 0 or cost < 0:
             violations.append(f"item {i}: invalid quantity/unit_cost")
@@ -137,7 +187,10 @@ def _fmt_money(v):
 
 
 def _as_of_from_params(params):
-    return params.get("pr_date") or params.get("deadline_date")
+    raw = params.get("pr_date") or params.get("deadline_date")
+    if raw is None:
+        return today_manila()
+    return as_of_date(raw)
 
 
 def _philgeps_posting(conn, params, abc):
@@ -164,10 +217,17 @@ def _enforce_entity_and_mode(conn, params, abc):
             "pe_type is required (NGA/GOCC/GFI/SUC/province/city/municipality/"
             "barangay); fail closed"
         )
-    mode = params.get("mode_of_procurement", "Small Value Procurement")
+    mode = _mode_from_params(params)
     regime = params.get("regime", "RA12009_IRR")
     as_of = _as_of_from_params(params)
     income_class = params.get("income_class")
+    tx_id = params.get("tx_id")
+    if tx_id is not None:
+        # SVP ceilings and the Direct Acquisition maximum are looked up by date.
+        # A transaction pinned to a superseded ruleset must not mix its old
+        # pinned rules with these new ones.
+        assert_pinned_rules_current(
+            conn, get_tx(conn, tx_id), "SVP/Direct Acquisition drafting")
     if mode == "Direct Acquisition":
         resolved = resolve_rules(conn, as_of, regime)
         da_max = get_rule(conn, resolved, "DIRECT_ACQUISITION_MAX")
@@ -198,9 +258,14 @@ def draft_chain(conn, params):
     Returns (docs, report) where each doc carries `data`, `render` spec and
     `file_hint`; report carries violations/notes from validate_chain().
     """
-    mode = params.get("mode_of_procurement", "Small Value Procurement")
+    mode = _mode_from_params(params)
     items = [dict(it) for it in params["items"]]
+    for i, it in enumerate(items, start=1):
+        _reject_nonfinite_amount(it.get("quantity"), f"item {i} quantity")
+        _reject_nonfinite_amount(it.get("unit_cost"), f"item {i} unit_cost")
     total, item_violations = compute_items(items)
+    if not math.isfinite(total):
+        raise CoreError("computed total is not finite")
     ceiling = _enforce_entity_and_mode(conn, params, total)
     posting = _philgeps_posting(conn, params, total)
     year = int(params["deadline_date"][:4])
@@ -249,6 +314,7 @@ def draft_chain(conn, params):
             "approved_by_designation": params["approved_by"]["designation"],
             "pe_type": params.get("pe_type", ""),
             "income_class": params.get("income_class") or "",
+            "mode_of_procurement": mode,
             "svp_ceiling_amount": None if ceiling is None else ceiling["amount"],
             "svp_ceiling_section_ref": None if ceiling is None else ceiling["section_ref"],
         },
@@ -344,6 +410,7 @@ def draft_chain(conn, params):
     if not suppliers:
         report = validate_chain(docs)
         report["violations"] = item_violations + report["violations"]
+        report["hard_violations"] = list(report.get("hard_violations") or [])
         report["numbering"] = {"PR": pr_no, "RFQ": rfq_no}
         report["generated_at"] = now()
         return docs, report
@@ -520,6 +587,7 @@ def draft_chain(conn, params):
 
     report = validate_chain(docs)
     report["violations"] = item_violations + po_item_violations + report["violations"]
+    report["hard_violations"] = list(report.get("hard_violations") or [])
     report["numbering"] = {"PR": pr_no, "RFQ": rfq_no, "RES": res_no, "PO": po_no}
     report["generated_at"] = now()
     return docs, report
@@ -546,16 +614,36 @@ def validate_chain(docs):
     # totals are computed, not trusted
     pr_total, pr_v = compute_items([dict(i) for i in pr["items"]])
     v += [f"purchase_request: {x}" for x in pr_v]
-    if round(pr_total, 2) != round(pr["total_amount"], 2):
+
+    def _finite_amount(val):
+        return (
+            not isinstance(val, bool)
+            and isinstance(val, (int, float))
+            and math.isfinite(val)
+        )
+
+    if not _finite_amount(pr.get("total_amount")):
+        v.append({
+            "code": "NONFINITE_AMOUNT",
+            "message": "abc/total_amount is missing or not finite; fail closed",
+        })
+    elif round(pr_total, 2) != round(pr["total_amount"], 2):
         v.append(f"purchase_request: line totals ({pr_total}) != total_amount ({pr['total_amount']})")
     if not full:
         # initiation-only chain (PR + RFQ): canvass has not happened yet
-        if round(rfq.get("abc", 0), 2) != round(pr["total_amount"], 2):
+        abc = rfq.get("abc", 0)
+        if not _finite_amount(pr.get("total_amount")) or not _finite_amount(abc):
+            v.append({
+                "code": "NONFINITE_AMOUNT",
+                "message": "abc/total_amount is missing or not finite; fail closed",
+            })
+        elif round(abc, 2) != round(pr["total_amount"], 2):
             v.append("request_for_quotation: abc != purchase_request total_amount")
         if rfq.get("pr_number_ref") != pr.get("pr_number"):
             v.append("request_for_quotation.pr_number_ref != purchase_request.pr_number")
         _check_svp_ceiling(pr, rfq, v)
-        return {"ok": not v, "violations": v, "notes": notes}
+        return {"ok": not v, "violations": _violation_messages(v), "notes": notes,
+                "hard_violations": _hard_violations(v)}
     po_total, po_v = compute_items([dict(i) for i in po["items"]])
     v += [f"purchase_order: {x}" for x in po_v]
     if round(po_total, 2) != round(po["total_amount"], 2):
@@ -627,27 +715,85 @@ def validate_chain(docs):
         v.append("delivery date is before the PO date")
 
     _check_svp_ceiling(pr, rfq, v)
-    return {"ok": not v, "violations": v, "notes": notes}
+    return {"ok": not v, "violations": _violation_messages(v), "notes": notes,
+            "hard_violations": _hard_violations(v)}
+
+
+HARD_VIOLATION_CODES = frozenset({
+    "SVP_CEILING_EXCEEDED",
+    "MODE_MISSING",
+    "PE_TYPE_REQUIRED",
+    "SVP_CEILING_UNRESOLVED",
+    "NONFINITE_AMOUNT",
+})
+
+
+def _violation_messages(violations):
+    msgs = []
+    for item in violations:
+        if isinstance(item, dict):
+            msgs.append(item.get("message") or item.get("code") or "")
+        else:
+            msgs.append(item)
+    return msgs
+
+
+def _hard_violations(violations):
+    hard = []
+    for item in violations:
+        if isinstance(item, dict) and item.get("code") in HARD_VIOLATION_CODES:
+            hard.append(item.get("message") or item["code"])
+    return hard
 
 
 def _check_svp_ceiling(pr, rfq, v):
-    mode = rfq.get("mode_of_procurement") or pr.get("mode_of_procurement") or ""
+    raw = rfq.get("mode_of_procurement")
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        raw = pr.get("mode_of_procurement")
+    try:
+        mode = normalize_procurement_mode(raw)
+    except CoreError:
+        v.append({
+            "code": "MODE_MISSING",
+            "message": (
+                "mode_of_procurement is missing or is not Small Value Procurement "
+                "or Direct Acquisition; fail closed"
+            ),
+        })
+        return
     if mode != "Small Value Procurement":
         return
     if not pr.get("pe_type"):
-        v.append("pe_type is required to apply the SVP ceiling; fail closed")
+        v.append({
+            "code": "PE_TYPE_REQUIRED",
+            "message": "pe_type is required to apply the SVP ceiling; fail closed",
+        })
         return
     ceiling = pr.get("svp_ceiling_amount")
     if ceiling is None:
-        v.append("SVP ceiling could not be resolved; fail closed (IRR RA 12009 Sec. 34)")
+        v.append({
+            "code": "SVP_CEILING_UNRESOLVED",
+            "message": "SVP ceiling could not be resolved; fail closed (IRR RA 12009 Sec. 34)",
+        })
         return
-    abc = pr.get("total_amount")
-    if abc is not None and round(abc, 2) > round(ceiling, 2):
+    abc = rfq.get("abc")
+    if abc is None:
+        abc = pr.get("total_amount")
+    if isinstance(abc, bool) or not isinstance(abc, (int, float)) or not math.isfinite(abc):
+        v.append({
+            "code": "NONFINITE_AMOUNT",
+            "message": "abc/total_amount is missing or not finite; fail closed",
+        })
+        return
+    if round(abc, 2) > round(ceiling, 2):
         section = pr.get("svp_ceiling_section_ref") or "IRR RA 12009 Sec. 34"
-        v.append(
-            f"ABC {abc:,.0f} exceeds the applicable SVP ceiling of "
-            f"{ceiling:,.0f} ({section})"
-        )
+        v.append({
+            "code": "SVP_CEILING_EXCEEDED",
+            "message": (
+                f"ABC {abc:,.0f} exceeds the applicable SVP ceiling of "
+                f"{ceiling:,.0f} ({section})"
+            ),
+        })
 
 
 # ------------------------------------------------------------- rendering
@@ -801,6 +947,11 @@ def render_pdfs(docs, out_dir, *, allow_invalid=False):
     report = docs.get("_report") or {}
     if not report:
         report = validate_chain(docs)
+    hard = report.get("hard_violations") or _hard_violations(report.get("violations") or [])
+    if hard:
+        raise ValueError(
+            "hard validation violations; refusing to render PDFs: "
+            + "; ".join(hard))
     if report["violations"] and not allow_invalid:
         raise ValueError(
             "chain failed validation; refusing to render PDFs: "

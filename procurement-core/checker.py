@@ -14,7 +14,7 @@ from __future__ import annotations
 from datetime import date
 
 from core import (
-    CoreError, get_tx, get_rule, resolve_rules, submit_verdict,
+    CoreError, get_tx, get_rule, resolve_tx_rules, submit_verdict,
     append_event, sha256_text, now, canonical,
 )
 
@@ -124,7 +124,7 @@ def evaluate_submission(conn, tx_id, checklist, extracted, actor_id="rules-engin
     tx = get_tx(conn, tx_id)
     if checklist.get("ruleset_version") != tx["ruleset_version"]:
         raise CoreError("checklist ruleset_version does not match the pinned transaction ruleset")
-    resolved = resolve_rules(conn, tx["posting_date"], tx["regime"])
+    resolved = resolve_tx_rules(conn, tx)
     if get_rule(conn, resolved, "CHECKLIST_AUTHORITY") != "BAC_APPROVED_PER_TRANSACTION":
         raise CoreError("checklist authority is not configured for this regime")
 

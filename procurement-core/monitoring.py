@@ -13,7 +13,9 @@ import html
 import os
 from datetime import date, timedelta
 
-from core import CoreError, STAGES, append_event, get_tx, now, uid
+from core import (
+    CoreError, STAGES, append_event, as_of_date, get_tx, now, today_manila, uid,
+)
 
 VALID_VO_DECISIONS = ("APPROVED", "REJECTED")
 DUE_SOON_DAYS = 7
@@ -171,7 +173,7 @@ def review_variation_order(conn, vo_id, decision, reviewer):
 # ---------------------------------------------------------------- status + alerts
 
 def compute_status(conn, tx_id, as_of=None):
-    as_of = _d(as_of) if as_of else date.today()
+    as_of = as_of_date(as_of) if as_of else today_manila()
     terms = conn.execute("SELECT * FROM contract_terms WHERE tx_id=?", (tx_id,)).fetchone()
     if not terms:
         return {"tx_id": tx_id, "monitored": False,
@@ -266,7 +268,7 @@ def dashboard(conn, as_of=None):
     open_vos = [v for s in statuses for v in s["variation_orders"]
                 if v["status"] == "PENDING"]
     return {
-        "as_of": (as_of or date.today().isoformat()),
+        "as_of": (as_of_date(as_of).isoformat() if as_of else today_manila().isoformat()),
         "contracts_tracked": len(statuses),
         "total_contract_value": round(sum(s["contract_amount"] for s in statuses), 2),
         "at_risk_contracts": sum(1 for s in statuses
