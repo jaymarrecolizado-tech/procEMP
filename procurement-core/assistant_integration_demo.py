@@ -8,7 +8,7 @@ Demonstrates the ProcEMP decision-support flow:
 4. Export a review-queue HTML dashboard and a schema-validated SFT JSONL stub
    record (training scaffolding).
 
-This proves the integration path, not that a production Qwen2.5-3B model is
+This proves the integration path, not that a production extraction model is
 trained. Real training requires approved/anonymized data, a QLoRA job, frozen
 benchmark evaluation, and human-gated promotion (see learning.py, plan.md).
 """
@@ -44,9 +44,9 @@ def main():
     conn = init_db(":memory:")
     schema = load_schema()
 
-    # 1) Loopback extraction stub (replace with real local Qwen2.5-3B server later).
+    # 1) Loopback extraction stub (replace with a local configured base-model server later).
     def responder(req):
-        resp = valid_stub_response(req.get("model_version", "qwen2.5-3b-ft-procurement-stub"))
+        resp = valid_stub_response(req.get("model_version"))
         # Simulate an uncertain field on one run by lowering confidence only when asked.
         if req.get("options", {}).get("simulate_uncertainty"):
             resp = json.loads(json.dumps(resp))
@@ -55,7 +55,7 @@ def main():
 
     server, url = _start_stub_server(responder)
     try:
-        backend = LocalHTTPBackend(url=url, model_version="qwen2.5-3b-ft-procurement-stub")
+        backend = LocalHTTPBackend(url=url)
 
         # 2) Transaction + custody/opening gates (required before reading bid contents).
         tx = create_transaction(

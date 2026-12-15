@@ -18,9 +18,11 @@ from core import (
 def main():
     conn = init_db(":memory:")
 
-    print("1. Regime suggestion (before GPPB transition guidance)")
-    print("  ", suggest_regime(conn, "2026-11-05")["regime"],
-          "- legal officer must choose explicitly\n")
+    print("1. Regime suggestion (Circular 01-2025 proposal; pending legal officer)")
+    sug = suggest_regime(conn, "2026-11-05", publication_kind="RFQ")
+    print("   regime:", sug["regime"], "| proposed:", sug.get("proposed_regime"),
+          "| status:", sug.get("policy_status"),
+          "- legal officer must confirm; never auto-selects\n")
 
     r = resolve_rules(conn, "2026-11-05", "RA12009_IRR")
     print("2. Resolved rules for a 2026 transaction")
@@ -195,7 +197,7 @@ def main():
                        training_batch_id=batch["batch_id"],
                        q_lora_config={"base_training_set": "original-train-v1",
                                       "replay_ratio": 0.3, "lora_r": 16},
-                       corpus_snapshot_id="corpus-ra12009-2025-02")
+                       corpus_snapshot_id="corpus-ra12009-2025-02r2")
     evl = evaluate_candidate(conn, "model-v1", {
         "philgeps_registration": {"correct": 10, "total": 10},
         "omnibus_sworn_statement": {"correct": 9, "total": 10},

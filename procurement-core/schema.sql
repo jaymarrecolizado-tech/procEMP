@@ -52,6 +52,12 @@ CREATE TABLE IF NOT EXISTS corpus_chunk (
   verified            INTEGER NOT NULL DEFAULT 0
 );
 
+CREATE TABLE IF NOT EXISTS corpus_chunk_membership (
+  chunk_id            TEXT NOT NULL REFERENCES corpus_chunk(chunk_id),
+  corpus_snapshot_id  TEXT NOT NULL REFERENCES corpus_snapshot(id),
+  PRIMARY KEY (chunk_id, corpus_snapshot_id)
+);
+
 CREATE TABLE IF NOT EXISTS transition_policy (
   id     INTEGER PRIMARY KEY CHECK (id = 1),
   status TEXT NOT NULL,
@@ -178,7 +184,9 @@ CREATE TABLE IF NOT EXISTS form_registry (
   body_available        INTEGER NOT NULL DEFAULT 0,
   verified              INTEGER NOT NULL DEFAULT 0,
   source                TEXT NOT NULL,
-  note                  TEXT
+  note                  TEXT,
+  not_yet_issued        INTEGER NOT NULL DEFAULT 0,
+  legacy_template       INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS draft (

@@ -28,7 +28,10 @@ import argparse
 import json
 import os
 
-from core import CoreError, _connect, canonical, get_tx, init_db, resolve_rules, get_rule
+from core import (
+    CoreError, _connect, canonical, get_tx, init_db, resolve_tx_rules, get_rule,
+    pinned_ruleset_superseded, warn_pinned_ruleset_superseded,
+)
 
 # Verification anchor: corpus chunks verified in seed_corpus.json.
 # If the corpus snapshot lacks Sec. 59.1, callers must not treat the
@@ -124,7 +127,8 @@ def build_checklist(conn, tx_id, *, approved_by, abc=None,
             f"(supported: {VALID_MODES}); BAC Secretariat must define the "
             "checklist for this mode — never auto-invent required documents"
         )
-    resolved = resolve_rules(conn, tx["posting_date"], tx["regime"])
+    resolved = resolve_tx_rules(conn, tx)
+    warn_pinned_ruleset_superseded(conn, tx)
     # Fail closed: raises UnverifiedRuleError for legacy/unverified regimes.
     get_rule(conn, resolved, "CHECKLIST_AUTHORITY")
     if resolved["ruleset_version"] != tx["ruleset_version"]:
@@ -181,9 +185,14 @@ def validate_checklist_for_checker(checklist, conn, tx_id):
     tx = get_tx(conn, tx_id)
     if checklist.get("ruleset_version") != tx["ruleset_version"]:
         raise CoreError("checklist ruleset_version does not match tx ruleset")
-    resolved = resolve_rules(conn, tx["posting_date"], tx["regime"])
+    resolved = resolve_tx_rules(conn, tx)
     get_rule(conn, resolved, "CHECKLIST_AUTHORITY")
     warnings = []
+    if pinned_ruleset_superseded(conn, tx):
+        warnings.append(
+            "transaction is pinned to a superseded ruleset; it keeps its pinned "
+            "rules and a LEGAL_OFFICER must decide whether it continues"
+        )
     if checklist.get("template_only"):
         warnings.append("template-generated checklist; BAC review/approval recorded in approved_by")
     return warnings

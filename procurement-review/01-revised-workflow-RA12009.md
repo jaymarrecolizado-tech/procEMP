@@ -5,7 +5,7 @@
 **Supersedes:** `ai-assisted-procurement-workflow.md` (RA 9184 / 2016 IRR baseline)
 **Target deployment:** DICT Regional Office II · local workstation first, then agency VPS
 **Legal sources verified:** IRR of RA 12009 (GPPB, Feb 2025), GPPB Resolution No. 03-2025 (14 May 2025), 2016 Revised IRR of RA 9184 (legacy, via GPPB/COA references)
-**Build status (2026-11-07):** **all 10 build steps implemented** in `procurement-core/` (stdlib-only prototype, 102 passing tests). The build order is complete. No model weights or embedding models are bundled; the Qwen2.5-3B fine-tune plugs in behind `extraction.LocalHTTPBackend`. Remaining work is external/legal confirmation and replacing prototype stubs — see §10.
+**Build status (2026-11-07):** **all 10 build steps implemented** in `procurement-core/` (stdlib-only prototype, 102 passing tests). The build order is complete. No model weights or embedding models are bundled; the configurable Qwen3.5 model (`model_config.py`, default `qwen3.5:9b`) plugs in behind `extraction.LocalHTTPBackend`. Remaining work is external/legal confirmation and replacing prototype stubs — see §10.
 
 > **Read this first.** The previous design is structurally sound but legally stale. RA 12009 took effect 13 August 2024; Section 115 of its IRR **repeals RA 9184 and Commonwealth Act No. 138**. Section 113 keeps RA 9184 in force before the IRR's effectivity and grants a **three-year transitory period from GPPB approval of the Standard Forms** (GPPB Res. 03-2025, 14 May 2025 → approximately May 2028). GPPB Res. 03-2025 also states that a subsequent issuance will clarify which law applies during the transition. Until that guidance is obtained, this design supports **both regimes** rather than guessing.
 
@@ -171,7 +171,7 @@ Also add to the timeline tracker: protest and request-for-reconsideration deadli
 
 ## 6. Model strategy
 
-- **Qwen2.5-3B fine-tune** → extraction, field classification, document-type detection **only**. Constrained JSON decoding with strict post-hoc schema validation. The adapter contract (`extraction.py`, `seed_extraction_schema.json`) requires typed fields, per-field confidence and page-level evidence; unknown document keys or hallucinated fields are schema violations that force `ABSTAIN`, never extra data. `LocalHTTPBackend` **refuses any non-loopback URL**, so bid data cannot leave the agency machine. The adapter — not the model — computes `prompt_hash`, so a model response cannot rewrite its own provenance.
+- **Qwen3.5 (configurable; no fine-tune plan)** → extraction, field classification, document-type detection **only**. Constrained JSON decoding with strict post-hoc schema validation. The adapter contract (`extraction.py`, `seed_extraction_schema.json`) requires typed fields, per-field confidence and page-level evidence; unknown document keys or hallucinated fields are schema violations that force `ABSTAIN`, never extra data. `LocalHTTPBackend` **refuses any non-loopback URL**, so bid data cannot leave the agency machine. The adapter — not the model — computes `prompt_hash`, so a model response cannot rewrite its own provenance.
 
 | Extraction outcome | System behaviour |
 |---|---|
@@ -225,7 +225,7 @@ Registries required: model version table (training snapshot, eval scores per sli
 | 3 | **State machine with the sealed-bid custody gate** | Done | Encodes the highest legal risk as a technical impossibility, not a policy |
 | 4 | **Deterministic checker + rules engine** | Done | Core verdict engine; advisory, evidence-backed, abstaining |
 | 5 | **Form registry + template library / field-fill drafting** | Done | Legal text must be deterministic; official bodies hash-registered by a human |
-| 6 | **OCR / extraction adapter (Qwen2.5-3B plug-in)** | Done | Model is a field extractor only; strict schema validation and loopback-only inference keep it inside the compliance boundary |
+| 6 | **OCR / extraction adapter (Qwen3.5 plug-in)** | Done | Model is a field extractor only; strict schema validation and loopback-only inference keep it inside the compliance boundary |
 | 7 | **As-of RAG + citation verification** | Done | Adds traceability; seeded with verified official passages, pinned per transaction, exact-section citation check |
 | 8 | **COA packaging, WORM sealing, read-only verification endpoint** | Done | Immutable sealed folders, meta-completeness flags, hash-chain attestation, CLI + loopback HTTP verification |
 | 9 | **Contract monitoring + dashboards** | Done | Milestones, delay/LD/variation-order flags, status reports, self-contained HTML dashboard |
@@ -247,7 +247,7 @@ The build order is complete; this is now a **prototype with all control paths im
 - Agency instrument defining the system as decision support; COA and DPO briefings; staff training.
 
 **Prototype stubs to replace:**
-- SQLite → PostgreSQL; in-process ledger → WORM-backed append-only store; local HTTP stub → real Qwen2.5-3B fine-tune served on loopback; `StubEmbedding` → `bge-m3` / `multilingual-e5`.
+- SQLite → PostgreSQL; in-process ledger → WORM-backed append-only store; local HTTP stub → real Qwen3.5 served on loopback; `StubEmbedding` → `bge-m3` / `multilingual-e5`. Default extraction/embedding names are `qwen3.5:9b` / `qwen3-embedding:0.6b` (`model_config.py`).
 - Full GPPB / COA / GPPB-circular corpus replacing the 13 verified seed passages and the legacy placeholder.
 - Real benchmark cases with confirmed-correct verdicts, real correction UI, and a real QLoRA training job (the pipeline, gates and registries are already in place).
 - Production hosting of the COA endpoint behind an authenticated reverse proxy, plus backup/restore drills and a records-retention schedule.

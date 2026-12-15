@@ -1,6 +1,6 @@
 """Track A scaffolding: training data format + loopback extraction server contract.
 
-This module helps integrate a real Qwen2.5-3B fine-tune with ProcEMP.
+This module helps integrate a locally configured base extraction model with ProcEMP.
 It is stdlib-only and prototype-oriented.
 
 Contract expected by ``extraction.LocalHTTPBackend`` (POST JSON to loopback URL):
@@ -39,8 +39,9 @@ import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from core import canonical, now, sha256_text
+from core import MAX_REQUEST_BYTES, canonical, now, sha256_text
 from extraction import SCHEMA_PATH, load_schema, valid_stub_response, validate_output
+from model_config import get_model_version_label
 
 
 def _pages_text(pages):
@@ -144,14 +145,33 @@ class _StubHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length) if length else b"{}"
+            if self.headers.get("Transfer-Encoding"):
+                self._send(400, {"error": "Transfer-Encoding is not supported"})
+                return
+            if "Content-Length" not in self.headers:
+                self._send(411, {"error": "Content-Length required"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length"))
+            except (TypeError, ValueError):
+                self._send(400, {"error": "invalid Content-Length"})
+                return
+            if length <= 0:
+                self._send(400, {"error": "invalid Content-Length"})
+                return
+            if length > MAX_REQUEST_BYTES:
+                self._send(413, {
+                    "error": "request body too large",
+                    "max_bytes": MAX_REQUEST_BYTES,
+                })
+                return
+            raw = self.rfile.read(length)
             req = json.loads(raw.decode("utf-8"))
-        except Exception as exc:
-            self._send(400, {"error": f"invalid JSON request: {exc}"})
+        except Exception:
+            self._send(400, {"error": "invalid JSON request"})
             return
         responder = self.responder or (lambda request: valid_stub_response(
-            request.get("model_version", "qwen2.5-3b-ft-procurement-stub")))
+            request.get("model_version") or get_model_version_label()))
         try:
             response = responder(req)
             if not isinstance(response, dict):
@@ -188,7 +208,7 @@ def main(argv=None):
     p.add_argument("--out", required=True)
     p.add_argument("--schema", default=SCHEMA_PATH)
     p.add_argument("--format", choices=["messages", "completion"], default="messages")
-    p.add_argument("--model-version", default="qwen2.5-3b-ft-procurement-stub")
+    p.add_argument("--model-version", default=None)
 
     p = sub.add_parser("serve-stub", help="Run a loopback HTTP stub for LocalHTTPBackend integration tests")
     p.add_argument("--host", default="127.0.0.1")
@@ -199,9 +219,10 @@ def main(argv=None):
     if args.cmd == "jsonl-stub":
         pages = [{"page": 1, "text": "PhilGEPS Platinum, valid until 2027-06-30"},
                  {"page": 2, "text": "Financial proposal: PHP 950,000.00"}]
-        target = valid_stub_response(args.model_version)
+        mv = args.model_version or get_model_version_label()
+        target = valid_stub_response(mv)
         record = (build_sft_record(pages=pages, target_response=target, schema=schema,
-                                   model_version=args.model_version,
+                                   model_version=mv,
                                    metadata={"source": "valid_stub_response"})
                   if args.format == "messages"
                   else build_completion_record(pages=pages, target_response=target,

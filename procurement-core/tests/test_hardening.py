@@ -103,7 +103,7 @@ class WorklistTests(unittest.TestCase):
         self.assertIn("Transition policy", text)
         self.assertIn("`rs-ra9184-2016`", text)
         self.assertIn("LEGACY-ANNEX-H-PLACEHOLDER", text)
-        self.assertIn("36 forms total", text)
+        self.assertIn("38 forms total", text)
         self.assertIn("HUMAN/EXTERNAL", text)
         # generator never marks unconfirmed policy as done
         self.assertIn("Do not auto-select", text)

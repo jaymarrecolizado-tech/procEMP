@@ -93,7 +93,7 @@ procurement-core/              Runnable prototype (Python stdlib only)
   core.py                      Rules registry, regime resolver, append-only hash-chained
                                ledger, numbering, state machine, human gates, migration
   checker.py                   Deterministic pass/fail rules engine (no LLM in decisions)
-  extraction.py                OCR/extraction adapter — the Qwen2.5-3B plug-in point;
+  extraction.py                OCR/extraction adapter — configured at runtime (Qwen3.5 tiers);
                                `extraction.py ocr`: PDF -> Poppler/tesseract -> typed extraction
   rag.py                       As-of retrieval + citation verification (BM25 default;
                                pluggable neural HTTPEmbedding, opt-in)
@@ -228,16 +228,16 @@ tested**. Two buckets of work remain (detail: §9.1 of the design doc).
 BAC Secretariat / legal officer:
 GPPB transition guidance; exact legacy Annex H thresholds; whether PhilGEPS exposes a
 supported posting API; GPPB authorization for accomplishing Standard Forms online;
-official form bodies for all 36 forms; e-signature basis (PNPKI / RA 8792) or wet-ink
+official form bodies for all 38 forms; e-signature basis (PNPKI / RA 8792) or wet-ink
 procedure; DPIA and NPC obligations under RA 10173; an agency instrument defining the
 system as decision support; COA/DPO briefings and staff training.
 
 **Prototype stubs to replace:**
 SQLite → PostgreSQL (dump/export scaffold done: `ops_migrate_pg.py` + `schema_pg.sql`;
 psql load + target-side verification remain operator steps); in-process ledger →
-WORM-backed store; `StubBackend` → the real
-Qwen2.5-3B fine-tune served on loopback; `StubEmbedding` → `bge-m3` / `multilingual-e5`;
-13 seed passages → the full GPPB/COA/GPPB-circular corpus; placeholder legacy corpus →
+WORM-backed store; `StubBackend` → a locally served Qwen3.5 base model
+(configured at runtime; no fine-tuning plan); `StubEmbedding` → `qwen3-embedding:0.6b`;
+45 seed passages → the full GPPB/COA/GPPB-circular corpus; placeholder legacy corpus →
 verified 2016 IRR text; synthetic benchmark cases → real historical cases with
 confirmed-correct verdicts; a real correction UI and QLoRA training job; authenticated
 reverse proxy, backup/restore drills and a records-retention schedule.

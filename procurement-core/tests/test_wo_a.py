@@ -88,7 +88,7 @@ class Fix1EffectivityAndThresholds(unittest.TestCase):
             resolve_rules(self.conn, "2025-02-24", "RA12009_IRR")
         resolved = resolve_rules(self.conn, "2025-02-25", "RA12009_IRR")
         self.assertEqual(resolved["regime"], "RA12009_IRR")
-        self.assertEqual(resolved["ruleset_id"], "rs-ra12009-2025-02")
+        self.assertEqual(resolved["ruleset_id"], "rs-ra12009-2025-02r2")
 
     def test_b_svp_ceiling_lgu_and_nga_table(self):
         svp_ceiling = getattr(core, "svp_ceiling", None)
@@ -340,7 +340,9 @@ class Fix5AdapterLimitsAndToken(unittest.TestCase):
                 FlagAdapter.called = True
                 return {"ok": True}
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), mas.make_handler(FlagAdapter()))
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            mas.make_handler(FlagAdapter(), token="synthetic-adapter-token-0001-wob2"))
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -401,7 +403,7 @@ class Fix5AdapterLimitsAndToken(unittest.TestCase):
                 return {"ok": True}
 
         prev = os.environ.get("PROCEMP_ADAPTER_TOKEN")
-        os.environ["PROCEMP_ADAPTER_TOKEN"] = "wo-a-secret"
+        os.environ["PROCEMP_ADAPTER_TOKEN"] = "wo-a-secret-token-00000000000001"
         server = ThreadingHTTPServer(("127.0.0.1", 0), mas.make_handler(FlagAdapter()))
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -546,7 +548,7 @@ class Rev2AdapterAuthAndLength(unittest.TestCase):
                 return {"ok": True, "model_version": "rev2-stub"}
 
         prev = os.environ.get("PROCEMP_ADAPTER_TOKEN")
-        os.environ["PROCEMP_ADAPTER_TOKEN"] = "rev2-roundtrip"
+        os.environ["PROCEMP_ADAPTER_TOKEN"] = "rev2-roundtrip-token-000000000001"
         server = ThreadingHTTPServer(("127.0.0.1", 0), mas.make_handler(EchoAdapter()))
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -585,7 +587,7 @@ class Rev2AdapterAuthAndLength(unittest.TestCase):
         prev_adapter = os.environ.get("PROCEMP_ADAPTER_TOKEN")
         prev_upstream = os.environ.get("PROCEMP_UPSTREAM_TOKEN")
         os.environ.pop("PROCEMP_ADAPTER_TOKEN", None)
-        os.environ["PROCEMP_UPSTREAM_TOKEN"] = "rev2-upstream"
+        os.environ["PROCEMP_UPSTREAM_TOKEN"] = "rev2-upstream-token-000000000001"
         server = ThreadingHTTPServer(("127.0.0.1", 0), CaptureHandler)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -594,7 +596,7 @@ class Rev2AdapterAuthAndLength(unittest.TestCase):
             client = mas.UpstreamClient(
                 "ollama", f"http://127.0.0.1:{port}/api/chat", "stub")
             client.complete("sys", "user")
-            self.assertEqual(seen["auth"], "Bearer rev2-upstream")
+            self.assertEqual(seen["auth"], "Bearer rev2-upstream-token-000000000001")
         finally:
             server.shutdown()
             server.server_close()
@@ -615,7 +617,7 @@ class Rev2AdapterAuthAndLength(unittest.TestCase):
                 return {"ok": True}
 
         prev = os.environ.get("PROCEMP_ADAPTER_TOKEN")
-        os.environ["PROCEMP_ADAPTER_TOKEN"] = "ascii-token"
+        os.environ["PROCEMP_ADAPTER_TOKEN"] = "ascii-token-00000000000000000001"
         server = ThreadingHTTPServer(("127.0.0.1", 0), mas.make_handler(FlagAdapter()))
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -648,7 +650,9 @@ class Rev2AdapterAuthAndLength(unittest.TestCase):
                 FlagAdapter.called = True
                 return {"ok": True}
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), mas.make_handler(FlagAdapter()))
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            mas.make_handler(FlagAdapter(), token="synthetic-adapter-token-0001-wob2"))
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -677,7 +681,9 @@ class Rev2AdapterAuthAndLength(unittest.TestCase):
                 FlagAdapter.called = True
                 return {"ok": True}
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), mas.make_handler(FlagAdapter()))
+        server = ThreadingHTTPServer(
+            ("127.0.0.1", 0),
+            mas.make_handler(FlagAdapter(), token="synthetic-adapter-token-0001-wob2"))
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -934,7 +940,7 @@ class Rev3UpstreamTokenSeparation(unittest.TestCase):
         import model_adapter_server as mas
         adapter_prev = os.environ.get("PROCEMP_ADAPTER_TOKEN")
         upstream_prev = os.environ.get("PROCEMP_UPSTREAM_TOKEN")
-        os.environ["PROCEMP_ADAPTER_TOKEN"] = "adapter-only-secret"
+        os.environ["PROCEMP_ADAPTER_TOKEN"] = "adapter-only-secret-000000000001"
         os.environ.pop("PROCEMP_UPSTREAM_TOKEN", None)
         server, port, seen = self._capture_auth()
         try:
@@ -951,14 +957,14 @@ class Rev3UpstreamTokenSeparation(unittest.TestCase):
         import model_adapter_server as mas
         adapter_prev = os.environ.get("PROCEMP_ADAPTER_TOKEN")
         upstream_prev = os.environ.get("PROCEMP_UPSTREAM_TOKEN")
-        os.environ["PROCEMP_ADAPTER_TOKEN"] = "adapter-only-secret"
-        os.environ["PROCEMP_UPSTREAM_TOKEN"] = "upstream-secret"
+        os.environ["PROCEMP_ADAPTER_TOKEN"] = "adapter-only-secret-000000000001"
+        os.environ["PROCEMP_UPSTREAM_TOKEN"] = "upstream-secret-0000000000000001"
         server, port, seen = self._capture_auth()
         try:
             client = mas.UpstreamClient(
                 "ollama", f"http://127.0.0.1:{port}/api/chat", "stub")
             client.complete("sys", "user")
-            self.assertEqual(seen["auth"], "Bearer upstream-secret")
+            self.assertEqual(seen["auth"], "Bearer upstream-secret-0000000000000001")
         finally:
             server.shutdown()
             server.server_close()

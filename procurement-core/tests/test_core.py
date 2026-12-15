@@ -83,7 +83,7 @@ def sample_verdict(resolved, **overrides):
         missing_documents=[], invalid_documents=[], notes=[],
         evidence_spans=[{"field": "omnibus.notarized", "page": 4}],
         rule_citations=[{"section": "IRR RA 12009 Sec. 59.1", "verified": True}],
-        model_version="qwen2.5-3b-ft-2026-10-01",
+        model_version="qwen3-5-9b-procurement-v1",
         ruleset_version=resolved["ruleset_version"],
         corpus_snapshot_id=resolved["corpus_snapshot_id"],
         prompt_hash=sha256_text("prompt-v1"),
@@ -267,7 +267,8 @@ class AcceptanceTests(unittest.TestCase):
             target = os.path.join(tmp, "vps.db")
             report = migrate(self.conn, target)
             self.assertTrue(report["ok"])
-            self.assertEqual(report["events_checked"], before["events_checked"])
+            # migrate() now appends MIGRATION_VERIFIED after the copied chain
+            self.assertEqual(report["events_checked"], before["events_checked"] + 1)
             target_conn = core._connect(target)
             self.assertTrue(verify_chain(target_conn)["ok"])
             self.assertEqual(
@@ -496,10 +497,16 @@ class FormTests(unittest.TestCase):
         self.assertEqual(get_tx(self.conn, self.tx)["stage"], "EVALUATION")
 
     def test_registered_official_form_allows_release_draft(self):
-        register_official_form(self.conn, "NOTICE_OF_AWARD", "a" * 64,
-                               "GPPB-03-2025-NOA-v1", "bac-secretariat-01")
-        draft = render_draft(self.conn, self.tx, "NOTICE_OF_AWARD", noa_fields(),
-                             for_release=True)
+        # NOTICE_OF_AWARD is not_yet_issued (WO-B); a STANDARD form can still be registered.
+        register_official_form(self.conn, "APP", "a" * 64,
+                               "GPPB-03-2025-APP-v1", "bac-secretariat-01")
+        draft = render_draft(self.conn, self.tx, "APP", {
+            "approved_by": "bac-secretariat-01",
+            "values": {"pe_name": "Synthetic PE", "fiscal_year": "2026",
+                       "approved_by": "hope-01", "approval_date": "2026-01-15"},
+            "source_refs": {"pe_name": "synthetic", "fiscal_year": "synthetic",
+                            "approved_by": "synthetic", "approval_date": "synthetic"},
+        }, for_release=True)
         self.assertEqual(draft["status"], DRAFT_UNSIGNED)
         self.assertIn("UNSIGNED", draft["body"])
 
@@ -542,7 +549,8 @@ class ExtractionTests(unittest.TestCase):
     def test_valid_extraction_passes_with_ocr_evidence(self):
         verdict, result = self._run(valid_stub_response())
         self.assertEqual(verdict["decision"], "PASS")
-        self.assertEqual(verdict["model_version"], "qwen2.5-3b-ft-procurement-v1")
+        from model_config import get_model_version_label
+        self.assertEqual(verdict["model_version"], get_model_version_label())
         self.assertEqual(verdict["rules_engine_version"], "rules-engine-1.0-no-llm")
         self.assertFalse(result.violations)
         self.assertTrue(any("page" in s for s in verdict["evidence_spans"]))
@@ -645,7 +653,7 @@ class RAGTests(unittest.TestCase):
 
     def _insert_chunk(self, chunk_id, **overrides):
         base = dict(
-            chunk_id=chunk_id, corpus_snapshot_id="corpus-ra12009-2025-02",
+            chunk_id=chunk_id, corpus_snapshot_id="corpus-ra12009-2025-02r2",
             law="IRR of RA 12009", issuance_no="IRR of RA 12009",
             section="34.1", regime="RA12009_IRR", effective_from="2025-02-01",
             effective_to=None, supersedes=None,
@@ -744,8 +752,8 @@ class RAGTests(unittest.TestCase):
 
     def test_snapshot_activation_requires_a_human(self):
         with self.assertRaises(CoreError):
-            self.rag.activate_snapshot("corpus-ra12009-2025-02", "")
-        self.rag.activate_snapshot("corpus-ra12009-2025-02", "legal-officer-01")
+            self.rag.activate_snapshot("corpus-ra12009-2025-02r2", "")
+        self.rag.activate_snapshot("corpus-ra12009-2025-02r2", "legal-officer-01")
         self.assertEqual(self.conn.execute(
             "SELECT count(*) c FROM ledger_event WHERE event_type='CORPUS_SNAPSHOT_ACTIVATED'"
         ).fetchone()["c"], 1)
@@ -1196,7 +1204,7 @@ class LearningTests(unittest.TestCase):
             self.conn, version=version, training_batch_id=batch_id,
             q_lora_config={"base_training_set": "original-train-v1",
                            "replay_ratio": 0.3, "lora_r": 16},
-            corpus_snapshot_id="corpus-ra12009-2025-02")
+            corpus_snapshot_id="corpus-ra12009-2025-02r2")
 
     def _baseline_production(self, batch_id):
         self._candidate("model-v1", batch_id)
@@ -1346,7 +1354,7 @@ class LearningTests(unittest.TestCase):
                                       "legal-officer-01", "does-not-exist")
         result = resolve_citation_feedback(self.conn, f["feedback_id"],
                                            "legal-officer-01",
-                                           "corpus-ra12009-2025-02")
+                                           "corpus-ra12009-2025-02r2")
         self.assertEqual(result["status"], "RESOLVED")
 
     def test_learning_dashboard_and_provenance(self):

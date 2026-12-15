@@ -10,7 +10,7 @@
 | Review UI | `python review_server.py --db procurement.db [--auth-token TOKEN] [--tls-cert/--tls-key]` | 8091 | 127.0.0.1 only |
 | COA verification (read-only) | `python coa_server.py serve --db procurement.db [--auth-token TOKEN] [--tls-cert/--tls-key]` | 8090 | 127.0.0.1 only |
 | Extraction stub (tests) | `python training_adapter.py serve-stub --port 8080` | 8080 | 127.0.0.1 only |
-| Extraction adapter | `python model_adapter_server.py --upstream-kind ollama/openai/llama_cpp --upstream-url http://127.0.0.1:... --model <name>` | 8092 | 127.0.0.1 only |
+| Extraction adapter | `PROCEMP_ADAPTER_TOKEN` **required**; `python model_adapter_server.py --upstream-kind ollama/openai/llama_cpp --upstream-url http://127.0.0.1:... --model <name>` | 8092 | 127.0.0.1 only |
 | Model plumbing check | `python model_plumbing_check.py check --url http://127.0.0.1:8092/extract` | — | loopback URL only |
 
 Non-loopback binds are refused in code. For LAN/VPS access, put an
@@ -100,16 +100,16 @@ remains an operator + DPO step**.
 ### 3.2 Embedding backend comparison (advisory)
 
 ```bash
-python embedding_compare.py                  # TF-IDF vs loopback LM Studio nomic
+python embedding_compare.py                  # TF-IDF vs loopback qwen3-embedding:0.6b
 python embedding_compare.py --json
 ```
 
 Compares the deterministic TF-IDF baseline against a loopback neural backend
-(OpenAI-compatible `/v1/embeddings`; LM Studio `text-embedding-nomic-embed-text-v1.5`)
+(OpenAI-compatible `/v1/embeddings`; default `qwen3-embedding:0.6b` via `model_config.py`)
 on 14 phrased/Taglish queries against the 13 public seed passages. Reported
 live (2026-11-08): **TF-IDF P@1=0.57 / R@3=0.86 / MRR=0.738; neural P@1=0.64 /
 R@3=0.93 / MRR=0.774** — a small edge overall, with worse rankings on
-`34.3`-style queries (nomic is English-leaning). Not a benchmark; production
+`34.3`-style queries (the small embedding is English-leaning). Not a benchmark; production
 still targets bge-m3/multilingual-e5 served locally. Citation verification is
 unchanged and authoritative regardless of backend.
 

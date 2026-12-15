@@ -2,7 +2,7 @@
 
 ## Design Principle
 
-The AI model (your fine-tuned Qwen2.5-3B + supporting tools) **assists and accelerates** every stage of the procurement cycle, but **does not replace the BAC (Bids and Awards Committee) or approving authority** at legally/decision-critical checkpoints. This keeps the system useful and fast while staying compliant — RA 9184 assigns specific statutory responsibilities to named human bodies (BAC, TWG, HOPE/Head of Procuring Entity), and a government system that lets AI make or silently finalize those calls would create real legal exposure. So: **AI drafts, flags, and recommends at every stage; humans approve at every stage that RA 9184 assigns to a named body.**
+The AI model (configurable Qwen3.5 via `model_config.py` + supporting tools) **assists and accelerates** every stage of the procurement cycle, but **does not replace the BAC (Bids and Awards Committee) or approving authority** at legally/decision-critical checkpoints. This keeps the system useful and fast while staying compliant — RA 9184 assigns specific statutory responsibilities to named human bodies (BAC, TWG, HOPE/Head of Procuring Entity), and a government system that lets AI make or silently finalize those calls would create real legal exposure. So: **AI drafts, flags, and recommends at every stage; humans approve at every stage that RA 9184 assigns to a named body.**
 
 ---
 
@@ -198,7 +198,7 @@ User/system query ("is a notarized SEC certificate required for this bid?")
         │
         ▼
  [Retrieved passages] ──┐
-                         ├──▶ [Fine-tuned Qwen2.5-3B] ──▶ Answer + citation
+                         ├──▶ [Qwen3.5 extraction model] ──▶ Answer + citation
  [Extracted fields] ─────┘       (cites section numbers,
                                    not just free-text answers)
 ```

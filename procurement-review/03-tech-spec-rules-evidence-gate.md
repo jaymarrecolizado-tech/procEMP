@@ -178,8 +178,8 @@ CREATE TABLE ledger_event (
   ],
   "confidence": 0.61,
   "decision": "ABSTAIN",
-  "model_version": "qwen2.5-3b-ft-2026-10-01",
-  "ruleset_version": "RA12009_IRR@2025-02",
+  "model_version": "qwen3.5:9b",
+  "ruleset_version": "RA12009_IRR@2025-02r2",
   "corpus_snapshot_id": "…",
   "prompt_hash": "sha256:…",
   "advisory": true
@@ -243,7 +243,7 @@ resolve_rules(as_of, mode, legacy_ref, override):
   5. return {regime, ruleset_version, active corpus_snapshot_id, rules for mode}
 ```
 
-**Transition handling:** pending GPPB guidance on which law applies during the transitory period is itself a config value (`TRANSITION_POLICY`), not code. When the issuance arrives, add a new `ruleset` row and a new `corpus_snapshot`; existing transactions keep their pinned values. A transaction posted under one regime and awarded under another is flagged `CROSS_REGIME_REVIEW` and blocked until a legal officer signs off.
+**Transition handling:** GPPB Circular 01-2025 Sec. 5.1 is encoded as an advisory `TRANSITION_POLICY` proposal (publication date of ITB/RFQ/REI; cutoff 25 February 2025). Status stays `PROPOSED_PENDING_LEGAL_OFFICER` until a named legal officer confirms it. `suggest_regime()` never auto-selects a regime; `create_transaction` still requires an explicit regime and `legal_basis_note`. Existing transactions keep their pinned values. A transaction posted under one regime and awarded under another is flagged `CROSS_REGIME_REVIEW` and blocked until a legal officer signs off.
 
 ---
 
@@ -396,3 +396,15 @@ can_transition(tx, from, to):
 | New documents arrive after archiving | A new numbered folder version is required with a recorded reason; the original stays intact |
 | COA endpoint bound to a non-loopback host | Refused; expose via authenticated reverse proxy instead |
 | Clock drift | Server time from a single NTP-synced source; `occurred_at` and `signed_at` validated against it |
+
+## WO-C rev 4 notes (transition-policy confirmation and pins)
+
+- `TRANSITION_POLICY_CONFIRMED` is a reserved ledger event type. `append_event` refuses it (any case, surrounding whitespace); only `confirm_transition_policy` writes it, after the configured role verifier returns exactly `True` (default: deny). Only events with `via = confirm_transition_policy` and `actor_role = LEGAL_OFFICER` count. Older unmarked confirmations (pre-rev 3) never count; re-running `confirm_transition_policy` writes a marked event that lists them in `unmarked_prior_event_ids`, and further calls are idempotent. Residual raw-SQL / in-process threat: see the residual-risk section of 02-risk-gap-register.md.
+- `resolve_tx_rules` always uses the transaction's pinned ruleset and corpus snapshot. A pin that is missing, empty, `None`, `0`, `False` or of another regime ABSTAINs; it never falls back to the date lookup. Pinned fields are immutable (`proc_tx_no_repin`), so there is no re-pin operation: a LEGAL_OFFICER must restore the pinned record or close the transaction and open a new one.
+- Metadata keys are screened for secrets after NFKC normalisation and removal of case, separators and camelCase (`bidPassword`, `authToken`, `clientSecret`, `sessionId` …); whole-word tokens such as `pass`, `pwd`, `pin`, `token` are blocked, while `bypass_note`, `passport_no` and `bac_secretariat` are allowed.
+
+## WO-C rev 4.1 notes
+
+- append_event rejects an event_type that is not a non-empty string (a non-string used to poison the chain).
+- Secret-key screening v2: NFKD, look-alike Cyrillic/Greek folding, simple leetspeak folding, fragments plus whole-word tokens, and benign qualifiers (count, date, level, fail, through, number, ...) that exempt only the ambiguous words pass/pin/token/session/sid/auth. Documented trade-offs are in the comment above _SECRET_KEY_FRAGMENTS in core.py.
+- Pinned-ruleset guard: core.assert_pinned_rules_current, warn_pinned_ruleset_superseded and svp_documents params["tx_id"]; see the residual-risk section of 02-risk-gap-register.md.
